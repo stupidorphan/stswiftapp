@@ -30,18 +30,23 @@ jobs:
           esac
           xcrun --sdk iphoneos --find actool
 
-      - name: Build a device IPA with xtool 2.0.0-beta.2
+      - name: Install xtool 2.0.0-beta.2
         shell: bash
+        timeout-minutes: 5
         run: |
           archive="$RUNNER_TEMP/xtool.app.zip"
-          curl --fail --location --retry 3 --proto '=https' --output "$archive" \
+          curl --fail --location --retry 2 --connect-timeout 15 --max-time 60 --proto '=https' --output "$archive" \
             'https://github.com/xtool-org/xtool/releases/download/2.0.0-beta.2/xtool.app.zip'
           printf '%s  %s\n' 93e780e4b4f96ba6d48b365bdfe9ae501f111f5dbb751a0d34b9e1317f5428db "$archive" | shasum -a 256 -c -
           ditto -x -k "$archive" "$RUNNER_TEMP"
-          tool="$RUNNER_TEMP/xtool.app/Contents/MacOS/xtool"
-          "$tool" --version
-          # The checkout has one app target and no shared .xcscheme.
-          "$tool" dev build --configuration release --ipa </dev/null
+          tool_dir="$RUNNER_TEMP/xtool.app/Contents/Resources/bin"
+          "$tool_dir/xtool" --version
+          printf '%s\n' "$tool_dir" >> "$GITHUB_PATH"
+
+      - name: Build a device IPA with xtool
+        shell: bash
+        timeout-minutes: 15
+        run: xtool dev build --configuration release --ipa </dev/null
 
       - name: Package and verify the unsigned device IPA
         shell: bash
