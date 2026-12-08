@@ -42,22 +42,35 @@ jobs:
           "$tool" --version
           # The checkout has one app target and no shared .xcscheme.
           "$tool" dev build --configuration release --ipa </dev/null
-          mkdir -p build
-          cp xtool/stswiftapp.ipa build/stswiftapp.ipa
 
-      - name: Verify the IPA payload
+      - name: Package and verify the unsigned device IPA
         shell: bash
         run: |
-          ipa=build/stswiftapp.ipa
-          unzip -tq "$ipa"
           work="$(mktemp -d)"
           trap 'rm -rf -- "$work"' EXIT
-          ditto -x -k "$ipa" "$work"
+          ditto -x -k xtool/stswiftapp.ipa "$work"
           app="$work/Payload/stswiftapp.app"
+          exe="$app/stswiftapp"
           [[ "$(plutil -extract CFBundleIdentifier raw -o - "$app/Info.plist")" == firefly.stswiftapp ]]
-          [[ "$(xcrun lipo -archs "$app/stswiftapp")" == arm64 ]]
-          xcrun vtool -show-build "$app/stswiftapp" | grep -E '^[[:space:]]*platform[[:space:]]+IOS[[:space:]]*$'
-          test ! -e "$app/embedded.mobileprovision"
+          [[ "$(plutil -extract MinimumOSVersion raw -o - "$app/Info.plist")" == 26.2 ]]
+          [[ "$(xcrun lipo -archs "$exe")" == arm64 ]]
+          xcrun vtool -show-build "$exe" | grep -E '^[[:space:]]*platform[[:space:]]+IOS[[:space:]]*$'
+          # xtool may ad-hoc sign even without --sign.
+          commands="$(xcrun otool -l "$exe")"
+          if grep -q LC_CODE_SIGNATURE <<< "$commands"; then
+            codesign --remove-signature "$exe"
+          fi
+          rm -rf -- "$app/_CodeSignature"
+          commands="$(xcrun otool -l "$exe")"
+          if grep -q LC_CODE_SIGNATURE <<< "$commands"; then
+            echo 'The device binary still has a code signature' >&2
+            exit 1
+          fi
+          [[ -z "$(find "$app" \( -name _CodeSignature -o -name embedded.mobileprovision \) -print)" ]]
+          mkdir -p build
+          ipa=build/stswiftapp.ipa
+          ditto -c -k --norsrc --keepParent "$work/Payload" "$ipa"
+          unzip -tq "$ipa"
           shasum -a 256 "$ipa"
 
       - name: Upload the new IPA
