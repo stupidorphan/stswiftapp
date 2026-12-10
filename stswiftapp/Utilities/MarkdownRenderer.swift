@@ -388,12 +388,21 @@ struct MarkdownText: View {
     var userName: String = ""
 
     var body: some View {
-        Text(MarkdownRenderer.render(
-            text,
-            quoteColor: quoteColor,
-            characterName: characterName,
-            userName: userName
-        ))
-        .textSelection(.enabled)
+        if DetailsParser.containsDetails(text) {
+            MessageSegmentsView(
+                segments: DetailsParser.segments(text),
+                quoteColor: quoteColor,
+                characterName: characterName,
+                userName: userName
+            )
+        } else {
+            Text(MarkdownRenderer.render(
+                text,
+                quoteColor: quoteColor,
+                characterName: characterName,
+                userName: userName
+            ))
+            .textSelection(.enabled)
+        }
     }
 }

@@ -219,3 +219,41 @@ struct ProviderNameTests {
         #expect(Set(ChatCompletionProvider.all.map(\.id)).count == ChatCompletionProvider.all.count)
     }
 }
+
+struct DetailsParserTests {
+    @Test func plainTextIsOneSegment() {
+        #expect(DetailsParser.segments("hello *there*") == [.text("hello *there*")])
+    }
+
+    @Test func detailsWithoutSummary() {
+        #expect(DetailsParser.segments("<details>hi</details>") ==
+                [.details(summary: nil, body: [.text("hi")], isOpen: false)])
+    }
+
+    @Test func summaryOpenAttributeAndSurroundingText() {
+        let text = "Before\n<DETAILS open>\n<summary>**Stats**</summary>\nHP: 10\n</details>\nAfter"
+        #expect(DetailsParser.segments(text) == [
+            .text("Before"),
+            .details(summary: "**Stats**", body: [.text("HP: 10")], isOpen: true),
+            .text("After"),
+        ])
+    }
+
+    @Test func nestedAndUnclosedBlocks() {
+        let text = "<details><summary>A</summary>x<details><summary>B</summary>y</details>z"
+        #expect(DetailsParser.segments(text) == [
+            .details(summary: "A", body: [
+                .text("x"),
+                .details(summary: "B", body: [.text("y")], isOpen: false),
+                .text("z"),
+            ], isOpen: false),
+        ])
+    }
+
+    @Test func tagsInCodeStayText() {
+        let text = "Use `<details>` like this"
+        #expect(DetailsParser.segments(text) == [.text(text)])
+        let fenced = "```\n<details>hi</details>\n```"
+        #expect(DetailsParser.segments(fenced) == [.text(fenced)])
+    }
+}
