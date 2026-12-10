@@ -34,7 +34,10 @@ struct STAuthAsyncImage: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
-        .task { await loadImage() }
+        .task(id: "\(avatar ?? "")#\(STAvatarRevisions.shared.revision(for: avatar))") {
+            imageData = nil; loadFailed = false
+            await loadImage()
+        }
     }
 
     private var fallbackAvatar: some View {
@@ -62,9 +65,11 @@ struct STAuthAsyncImage: View {
         }
 
         // Try thumbnail, fall back to character avatar, then user avatars
+        let file = avatar.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+"))) ?? avatar
         let paths = [
+            "/thumbnail?type=avatar&file=\(file)",
             "/thumbnail/avatar/\(avatar)?type=avatar",
-            "/thumbnail?type=persona&file=\(avatar)",
+            "/thumbnail?type=persona&file=\(file)",
             "/characters/\(avatar)",
             "/User%20Avatars/\(avatar)"
         ]
@@ -72,6 +77,7 @@ struct STAuthAsyncImage: View {
         for path in paths {
             guard var req = STAPIClient.shared.authenticatedRequest(for: path) else { continue }
             req.timeoutInterval = 15
+            if STAvatarRevisions.shared.revision(for: avatar) > 0 { req.cachePolicy = .reloadIgnoringLocalCacheData }
 
             do {
                 let (data, resp) = try await STAPIClient.shared.urlSessionForImages.data(for: req)
@@ -117,7 +123,10 @@ struct STAuthCircularImage: View {
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
-        .task { await loadImage() }
+        .task(id: "\(avatar ?? "")#\(STAvatarRevisions.shared.revision(for: avatar))") {
+            imageData = nil; loadFailed = false
+            await loadImage()
+        }
     }
 
     private var fallback: some View {
@@ -141,7 +150,9 @@ struct STAuthCircularImage: View {
             imageData = cached
             return
         }
+        let file = avatar.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+"))) ?? avatar
         let paths = [
+            "/thumbnail?type=avatar&file=\(file)",
             "/thumbnail/avatar/\(avatar)?type=avatar",
             "/characters/\(avatar)",
             "/User%20Avatars/\(avatar)"
@@ -149,6 +160,7 @@ struct STAuthCircularImage: View {
         for path in paths {
             guard var req = STAPIClient.shared.authenticatedRequest(for: path) else { continue }
             req.timeoutInterval = 15
+            if STAvatarRevisions.shared.revision(for: avatar) > 0 { req.cachePolicy = .reloadIgnoringLocalCacheData }
             do {
                 let (data, resp) = try await STAPIClient.shared.urlSessionForImages.data(for: req)
                 guard let httpResp = resp as? HTTPURLResponse, httpResp.statusCode == 200 else { continue }

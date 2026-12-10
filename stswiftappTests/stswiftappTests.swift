@@ -2,16 +2,220 @@
 //  stswiftappTests.swift
 //  stswiftappTests
 //
-//  Created by Leah on 7/4/26.
-//
 
+import Foundation
 import Testing
 @testable import stswiftapp
 
-struct stswiftappTests {
+private func decodeLines(_ jsonl: String) throws -> [JSONValue] {
+    try JSONDecoder().decode([JSONValue].self, from: Data(jsonl.utf8))
+}
 
-    @Test func example() async throws {
-        // Write your test here and use APIs like `#expect(...)` to check expected conditions.
+private func encodeObject(_ message: STChatMessage) throws -> [String: Any] {
+    let data = try JSONEncoder().encode(message)
+    return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+}
+
+@MainActor
+struct ChatRoundTripTests {
+
+    static let stMessage = """
+    {"name":"Seraphina","is_user":false,"is_system":false,"send_date":"December 10, 2026 3:45pm",
+     "mes":"Hello","extra":{"api":"openai","model":"gpt","token_count":42,"reasoning":"","bias":null},
+     "swipe_id":0,"swipes":["Hello"],
+     "swipe_info":[{"send_date":"December 10, 2026 3:45pm","gen_started":"2026-12-10T15:45:00.000Z","extra":{"token_count":42}}],
+     "gen_started":"2026-12-10T15:45:00.000Z","force_avatar":"x.png","title":"t"}
+    """
+
+    @Test func unknownFieldsAndNonStringExtraSurviveRoundTrip() throws {
+        let message = try JSONDecoder().decode(STChatMessage.self, from: Data(Self.stMessage.utf8))
+        #expect(message.extra["token_count"] == .int(42))
+
+        let out = try encodeObject(message)
+        let original = try #require(try JSONSerialization.jsonObject(with: Data(Self.stMessage.utf8)) as? [String: Any])
+        #expect(NSDictionary(dictionary: out).isEqual(to: original))
     }
 
+    @Test func editUpdatesCurrentSwipeAndKeepsOtherFields() throws {
+        var message = try JSONDecoder().decode(STChatMessage.self, from: Data(Self.stMessage.utf8))
+        message.setText("Edited")
+        let out = try encodeObject(message)
+        #expect(out["mes"] as? String == "Edited")
+        #expect(out["swipes"] as? [String] == ["Edited"])
+        #expect(out["force_avatar"] as? String == "x.png")
+        #expect((out["extra"] as? [String: Any])?["token_count"] as? Int == 42)
+    }
+
+    @Test func appendSwipeKeepsSwipeInfoParallel() throws {
+        var message = try JSONDecoder().decode(STChatMessage.self, from: Data(Self.stMessage.utf8))
+        message.appendSwipe("Second", sendDate: "later")
+        let out = try encodeObject(message)
+        #expect(out["swipes"] as? [String] == ["Hello", "Second"])
+        #expect(out["swipe_id"] as? Int == 1)
+        let info = try #require(out["swipe_info"] as? [[String: Any]])
+        #expect(info.count == 2)
+        #expect(info[0]["gen_started"] as? String == "2026-12-10T15:45:00.000Z")
+        #expect(info[1]["send_date"] as? String == "later")
+
+        message.selectSwipe(0)
+        #expect(message.mes == "Hello")
+        #expect(message.sendDate == "December 10, 2026 3:45pm")
+        #expect(message.extra["token_count"] == .int(42))
+    }
+
+    @Test func appendSwipePadsMissingSwipeInfo() {
+        var message = STChatMessage(raw: ["name": .string("A"), "mes": .string("one"), "is_user": .bool(false)])
+        message.appendSwipe("two", sendDate: "d2")
+        let info = message.jsonObject["swipe_info"]?.arrayValue
+        #expect(message.swipes == ["one", "two"])
+        #expect(info?.count == 2)
+    }
+
+    @Test func headerIsSplitOffAndWrittenBack() throws {
+        let lines = try decodeLines("""
+        [{"user_name":"Me","character_name":"Bot","create_date":"2026-01-01@10h00m00s","chat_metadata":{"integrity":"abc","note_prompt":"x"}},
+         {"name":"Bot","is_user":false,"mes":"hi"}]
+        """)
+        let file = STChatFile.split(lines)
+        #expect(file.header?["chat_metadata"]?.objectValue?["integrity"] == .string("abc"))
+        #expect(file.messages.map(\.mes) == ["hi"])
+        #expect(STChatFile.lines(header: file.header, messages: file.messages) == lines)
+    }
+
+    @Test func groupChatWithoutHeaderKeepsFirstMessage() throws {
+        let lines = try decodeLines("""
+        [{"name":"A","is_user":false,"mes":"first"},{"name":"B","is_user":false,"mes":"second"}]
+        """)
+        let file = STChatFile.split(lines)
+        #expect(file.header == nil)
+        #expect(file.messages.map(\.mes) == ["first", "second"])
+    }
+
+    @Test func legacyPlaceholderHeaderIsDropped() throws {
+        let lines = try decodeLines("""
+        [{"name":"h","is_user":false,"is_system":true,"send_date":"","mes":"","extra":{}},
+         {"name":"Bot","is_user":false,"mes":"hi"}]
+        """)
+        let file = STChatFile.split(lines)
+        #expect(file.header == nil)
+        #expect(file.messages.map(\.mes) == ["hi"])
+    }
+}
+
+@MainActor
+struct SettingsMergeTests {
+
+    @Test func onlyChangedValuesAreWritten() {
+        let baseline: [String: Any] = ["oai_settings.temp_openai": 0.7, "oai_settings.openai_model": "a", "repetition_penalty": 1.0]
+        let current: [String: Any] = ["oai_settings.temp_openai": 0.9, "oai_settings.openai_model": "a", "repetition_penalty": 1.0]
+        let changes = SettingsStore.changedValues(current, from: baseline)
+        #expect(Array(changes.keys) == ["oai_settings.temp_openai"])
+    }
+
+    @Test func applyKeepsUnrelatedSettingsAndRemovesNulls() {
+        var server: [String: Any] = [
+            "power_user": ["personas": ["a.png": "Alice"]],
+            "oai_settings": ["temp_openai": 1.0, "openai_model": "web-changed", "seed": 5, "assistant_prefill": "keep"],
+        ]
+        SettingsStore.apply(["oai_settings.temp_openai": 0.5, "oai_settings.seed": NSNull()], to: &server)
+        let oai = server["oai_settings"] as? [String: Any]
+        #expect(oai?["temp_openai"] as? Double == 0.5)
+        #expect(oai?["openai_model"] as? String == "web-changed")
+        #expect(oai?["assistant_prefill"] as? String == "keep")
+        #expect(oai?["seed"] == nil)
+        #expect((server["power_user"] as? [String: Any])?["personas"] != nil)
+    }
+
+    @Test func personaWriteKeepsOtherPersonasAndExtraFields() {
+        var settings: [String: Any] = ["power_user": [
+            "personas": ["a.png": "Alice", "b.png": "Bob"],
+            "persona_descriptions": ["a.png": ["description": "old", "connections": [["type": "character", "id": "x"]], "future_field": 1]],
+            "default_persona": "a.png",
+        ]]
+        let alice = STPersona(avatarId: "a.png", name: "Alice 2", description: "new", title: "", position: 0, depth: 2, role: 0, lorebook: "", isDefault: false)
+        PersonaListViewModel.write(alice, into: &settings)
+
+        let powerUser = settings["power_user"] as? [String: Any]
+        let names = powerUser?["personas"] as? [String: Any]
+        let entry = (powerUser?["persona_descriptions"] as? [String: Any])?["a.png"] as? [String: Any]
+        #expect(names?["b.png"] as? String == "Bob")
+        #expect(names?["a.png"] as? String == "Alice 2")
+        #expect(entry?["description"] as? String == "new")
+        #expect(entry?["future_field"] as? Int == 1)
+        #expect((entry?["connections"] as? [Any])?.count == 1)
+
+        PersonaListViewModel.remove(avatarId: "a.png", from: &settings)
+        let after = settings["power_user"] as? [String: Any]
+        #expect((after?["personas"] as? [String: Any])?["a.png"] == nil)
+        #expect(after?["default_persona"] is NSNull)
+    }
+}
+
+@MainActor
+struct ActivePresetTests {
+
+    @Test func activePresetIsWrittenToOAISettings() {
+        var server: [String: Any] = ["oai_settings": ["preset_settings_openai": "Default", "temp_openai": 1.0]]
+        SettingsStore.apply(["oai_settings.preset_settings_openai": "Creative"], to: &server)
+        let oai = server["oai_settings"] as? [String: Any]
+        #expect(oai?["preset_settings_openai"] as? String == "Creative")
+        #expect(oai?["temp_openai"] as? Double == 1.0)
+    }
+}
+
+@MainActor
+struct ProviderModelTests {
+
+    @Test func modelKeyPerProvider() {
+        #expect(SettingsStore.modelKey(for: "openai") == "openai_model")
+        #expect(SettingsStore.modelKey(for: "custom") == "custom_model")
+        #expect(SettingsStore.modelKey(for: "claude") == "claude_model")
+        #expect(SettingsStore.modelKey(for: "makersuite") == "google_model")
+    }
+
+    @Test func hydrateReadsTheCurrentProvidersModel() {
+        let store = SettingsStore()
+        store.hydrate(from: ["oai_settings": [
+            "chat_completion_source": "custom",
+            "openai_model": "gpt-4-turbo",
+            "custom_model": "mimo-v2",
+            "repetition_penalty_openai": 1.1,
+        ]])
+        #expect(store.model == "mimo-v2")
+        #expect(store.repetitionPenalty == 1.1)
+    }
+
+    @Test func presetUsesPresetFieldNames() {
+        let store = SettingsStore()
+        store.hydrate(from: ["oai_settings": ["chat_completion_source": "custom", "custom_model": "old"]])
+        store.applyPresetFields([
+            "custom_model": "new-model", "openai_model": "ignored",
+            "temperature": 0.0, "openai_max_tokens": 4096, "frequency_penalty": 0.3,
+            "stream_openai": false, "seed": -1,
+        ])
+        #expect(store.model == "new-model")
+        #expect(store.temperature == 0.0)
+        #expect(store.maxTokens == 4096)
+        #expect(store.frequencyPenalty == 0.3)
+        #expect(store.streamEnabled == false)
+        #expect(store.seed == 0)
+    }
+
+    @Test func presetConnectionIsSkippedWhenUnbound() {
+        let store = SettingsStore()
+        store.hydrate(from: ["oai_settings": ["chat_completion_source": "custom", "custom_model": "keep"]])
+        store.applyPresetFields(["chat_completion_source": "claude", "claude_model": "x", "temperature": 0.5], includeConnection: false)
+        #expect(store.chatCompletionSource == "custom")
+        #expect(store.model == "keep")
+        #expect(store.temperature == 0.5)
+    }
+}
+
+struct ProviderNameTests {
+    @Test func knownAndUnknownProviderNames() {
+        #expect(ChatCompletionProvider.name(for: "makersuite") == "Google AI Studio")
+        #expect(ChatCompletionProvider.name(for: "azure_openai") == "Azure OpenAI")
+        #expect(ChatCompletionProvider.name(for: "something_new") == "something_new")
+        #expect(Set(ChatCompletionProvider.all.map(\.id)).count == ChatCompletionProvider.all.count)
+    }
 }

@@ -15,7 +15,10 @@ struct SettingsView: View {
     @State private var selectedModelOption: String = ""
     private let customModelSentinel = "__custom__"
 
-    let providers = ["openai", "claude", "openrouter", "custom", "groq", "deepseek", "mistralai", "cohere", "perplexity", "xai", "fireworks", "makersuite", "vertexai", "ai21", "chutes", "electronhub", "nanogpt", "aimlapi", "pollinations", "cometapi", "moonshot", "azure_openai", "zai", "siliconflow", "minimax", "workers_ai"]
+    /// Chat Completion sources, sorted by the name SillyTavern shows for them.
+    private let providers = ChatCompletionProvider.all.sorted {
+        $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+    }
 
     var body: some View {
         NavigationStack {
@@ -23,7 +26,11 @@ struct SettingsView: View {
                 // MARK: API
                 Section {
                     Picker("Provider", selection: store.chatCompletionSourceBinding) {
-                        ForEach(providers, id: \.self) { Text($0.capitalized).tag($0) }
+                        ForEach(providers) { Text($0.name).tag($0.id) }
+                        // Keep a source the app doesn't list selectable, so the picker isn't blank.
+                        if !providers.contains(where: { $0.id == store.chatCompletionSource }) {
+                            Text(ChatCompletionProvider.name(for: store.chatCompletionSource)).tag(store.chatCompletionSource)
+                        }
                     }
                     .onChange(of: store.chatCompletionSource) { _, _ in
                         Task { await store.fetchModels() }
@@ -70,11 +77,13 @@ struct SettingsView: View {
 
                     if !store.currentPresetNames.isEmpty {
                         Picker("Preset", selection: store.selectedPresetBinding) {
-                            Text("None").tag("")
+                            // Only offered when the server has no active preset recorded.
+                            if store.selectedPreset.isEmpty { Text("None").tag("") }
+                            // Keep the active preset selectable even if it's missing from the list.
+                            if !store.selectedPreset.isEmpty && !store.currentPresetNames.contains(store.selectedPreset) {
+                                Text(store.selectedPreset).tag(store.selectedPreset)
+                            }
                             ForEach(store.currentPresetNames, id: \.self) { Text($0).tag($0) }
-                        }
-                        if !store.selectedPreset.isEmpty {
-                            Button("Load Preset") { store.loadPreset(store.selectedPreset) }
                         }
                     }
                 } header: {
@@ -111,9 +120,13 @@ struct SettingsView: View {
                         HStack {
                             Text(name).font(.body)
                             Spacer()
-                            Button("Apply") { store.loadPreset(name) }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                            if name == store.selectedPreset {
+                                Image(systemName: "checkmark").foregroundStyle(.tint)
+                            } else {
+                                Button("Apply") { store.loadPreset(name) }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
                         }
                     }
                 } header: {
@@ -239,7 +252,7 @@ struct SettingsView: View {
             .alert("Factory Reset", isPresented: $showFactoryReset) {
                 Button("Reset", role: .destructive) { store.factoryReset() }
                 Button("Cancel", role: .cancel) {}
-            } message: { Text("Restore all settings to defaults. Cannot be undone.") }
+            } message: { Text("Restore the API and sampling settings on this screen to their defaults. Personas and other SillyTavern settings aren't changed.") }
             .fileImporter(isPresented: $showImporter, allowedContentTypes: [.json]) { result in
                 if case .success(let url) = result, let data = try? Data(contentsOf: url) {
                     store.importSettings(from: data)
@@ -270,3 +283,43 @@ struct STConnectionTestBody: Codable {
     let proxy_password: String; let custom_include_headers: String
 }
 struct STPresetGetBody: Codable { let name: String }
+
+/// A SillyTavern Chat Completion source: its `chat_completion_source` id and display name.
+struct ChatCompletionProvider: Identifiable, Hashable {
+    let id: String
+    let name: String
+
+    static let all: [ChatCompletionProvider] = [
+        .init(id: "openai", name: "OpenAI"),
+        .init(id: "claude", name: "Claude"),
+        .init(id: "openrouter", name: "OpenRouter"),
+        .init(id: "custom", name: "Custom (OpenAI-compatible)"),
+        .init(id: "groq", name: "Groq"),
+        .init(id: "deepseek", name: "DeepSeek"),
+        .init(id: "mistralai", name: "Mistral AI"),
+        .init(id: "cohere", name: "Cohere"),
+        .init(id: "perplexity", name: "Perplexity"),
+        .init(id: "xai", name: "xAI (Grok)"),
+        .init(id: "fireworks", name: "Fireworks AI"),
+        .init(id: "makersuite", name: "Google AI Studio"),
+        .init(id: "vertexai", name: "Google Vertex AI"),
+        .init(id: "ai21", name: "AI21"),
+        .init(id: "chutes", name: "Chutes"),
+        .init(id: "electronhub", name: "Electron Hub"),
+        .init(id: "nanogpt", name: "NanoGPT"),
+        .init(id: "aimlapi", name: "AI/ML API"),
+        .init(id: "pollinations", name: "Pollinations"),
+        .init(id: "cometapi", name: "CometAPI"),
+        .init(id: "moonshot", name: "Moonshot AI"),
+        .init(id: "azure_openai", name: "Azure OpenAI"),
+        .init(id: "zai", name: "Z.AI (GLM)"),
+        .init(id: "siliconflow", name: "SiliconFlow"),
+        .init(id: "minimax", name: "MiniMax"),
+        .init(id: "workers_ai", name: "Cloudflare Workers AI"),
+    ]
+
+    /// The display name for a source id, or the id itself if it isn't known.
+    static func name(for id: String) -> String {
+        all.first { $0.id == id }?.name ?? id
+    }
+}

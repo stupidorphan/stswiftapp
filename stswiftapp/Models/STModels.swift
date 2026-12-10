@@ -61,7 +61,8 @@ struct STCharacter: Codable, Identifiable, Hashable {
     let spec: String?
     let specVersion: String?
 
-    var id: String { name }
+    /// The avatar file name is the character's unique key; names can repeat.
+    var id: String { avatar.isEmpty ? name : avatar }
 
     /// Placeholder for group chat contexts where no real character exists.
     static func groupPlaceholder(name: String, avatar: String) -> STCharacter {
@@ -152,7 +153,8 @@ struct STCharacter: Codable, Identifiable, Hashable {
         creator = extract(.creator) ?? ""
         characterVersion = extract(.characterVersion) ?? ""
         talkativeness = extract(.talkativeness) ?? 0.5
-        fav = extract(.fav) ?? false
+        // SillyTavern has stored this as a bool and as the string "true".
+        fav = extract(.fav) ?? ((extract(.fav) as String?) == "true")
         createDate = extract(.createDate)
         avatar = extract(.avatar) ?? ""
         dateAdded = extract(.dateAdded)
@@ -195,34 +197,46 @@ struct STCharacter: Codable, Identifiable, Hashable {
 
 struct STChatMessage: Codable, Identifiable, Hashable {
     var id = UUID()
-    let name: String
-    let isUser: Bool
-    let isSystem: Bool
-    let sendDate: String
+    var name: String
+    var isUser: Bool
+    var isSystem: Bool
+    var sendDate: String
     var mes: String
-    let extra: [String: String]
+    var extra: [String: JSONValue]
     var swipes: [String]?
     var swipeID: Int?
 
-    enum CodingKeys: String, CodingKey {
-        case name, mes, swipes
-        case isUser = "is_user"
-        case isSystem = "is_system"
-        case sendDate = "send_date"
-        case swipeID = "swipe_id"
-        case extra
+    /// Every field the server sent, including ones the app doesn't model
+    /// (`swipe_info`, `gen_started`, `force_avatar`, …). Encoding starts from
+    /// this so a load → save round trip never drops data.
+    private(set) var raw: [String: JSONValue] = [:]
+
+    private enum Key {
+        static let name = "name", isUser = "is_user", isSystem = "is_system"
+        static let sendDate = "send_date", mes = "mes", extra = "extra"
+        static let swipes = "swipes", swipeID = "swipe_id", swipeInfo = "swipe_info"
+    }
+
+    init(raw: [String: JSONValue]) {
+        self.raw = raw
+        name = raw[Key.name]?.stringValue ?? ""
+        isUser = raw[Key.isUser]?.boolValue ?? false
+        isSystem = raw[Key.isSystem]?.boolValue ?? false
+        sendDate = raw[Key.sendDate]?.stringValue ?? ""
+        mes = raw[Key.mes]?.stringValue ?? ""
+        extra = raw[Key.extra]?.objectValue ?? [:]
+        swipes = raw[Key.swipes]?.arrayValue.flatMap { arr in
+            let strings = arr.compactMap(\.stringValue)
+            return strings.count == arr.count ? strings : nil
+        }
+        swipeID = raw[Key.swipeID]?.intValue
     }
 
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        name = (try? container.decode(String.self, forKey: .name)) ?? ""
-        isUser = (try? container.decode(Bool.self, forKey: .isUser)) ?? false
-        isSystem = (try? container.decode(Bool.self, forKey: .isSystem)) ?? false
-        sendDate = (try? container.decode(String.self, forKey: .sendDate)) ?? ""
-        mes = (try? container.decode(String.self, forKey: .mes)) ?? ""
-        extra = (try? container.decode([String: String].self, forKey: .extra)) ?? [:]
-        swipes = try? container.decodeIfPresent([String].self, forKey: .swipes)
-        swipeID = try? container.decodeIfPresent(Int.self, forKey: .swipeID)
+        guard case .object(let object) = try JSONValue(from: decoder) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Chat message is not an object"))
+        }
+        self.init(raw: object)
     }
 
     init(
@@ -231,7 +245,7 @@ struct STChatMessage: Codable, Identifiable, Hashable {
         isSystem: Bool,
         sendDate: String,
         mes: String,
-        extra: [String: String],
+        extra: [String: JSONValue],
         swipes: [String]?,
         swipeID: Int?
     ) {
@@ -243,6 +257,73 @@ struct STChatMessage: Codable, Identifiable, Hashable {
         self.extra = extra
         self.swipes = swipes
         self.swipeID = swipeID
+        if let swipes {
+            // SillyTavern keeps swipe_info parallel to swipes.
+            raw[Key.swipeInfo] = .array(swipes.map { _ in Self.swipeInfoEntry(sendDate: sendDate, extra: extra) })
+        }
+    }
+
+    /// The message as SillyTavern stores it: the original fields with the app's values on top.
+    var jsonObject: [String: JSONValue] {
+        var out = raw
+        out[Key.name] = .string(name)
+        out[Key.isUser] = .bool(isUser)
+        if isSystem || raw[Key.isSystem] != nil { out[Key.isSystem] = .bool(isSystem) }
+        if !sendDate.isEmpty || raw[Key.sendDate] != nil { out[Key.sendDate] = .string(sendDate) }
+        out[Key.mes] = .string(mes)
+        if !extra.isEmpty || raw[Key.extra] != nil { out[Key.extra] = .object(extra) }
+        if let swipes { out[Key.swipes] = .array(swipes.map(JSONValue.string)) }
+        if let swipeID { out[Key.swipeID] = .int(Int64(swipeID)) }
+        return out
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try JSONValue.object(jsonObject).encode(to: encoder)
+    }
+
+    // MARK: Edits that keep SillyTavern's swipe bookkeeping consistent
+
+    /// Replace the text, including the stored copy of the current swipe.
+    mutating func setText(_ text: String) {
+        mes = text
+        if let swipeID, var swipes, swipes.indices.contains(swipeID) {
+            swipes[swipeID] = text
+            self.swipes = swipes
+        }
+    }
+
+    /// Show another stored swipe, restoring its send date and extra like SillyTavern does.
+    mutating func selectSwipe(_ index: Int) {
+        guard let swipes, swipes.indices.contains(index) else { return }
+        swipeID = index
+        mes = swipes[index]
+        if let info = raw[Key.swipeInfo]?.arrayValue, info.indices.contains(index),
+           let entry = info[index].objectValue {
+            if let date = entry[Key.sendDate]?.stringValue { sendDate = date }
+            if let entryExtra = entry[Key.extra]?.objectValue { extra = entryExtra }
+        }
+    }
+
+    /// Add a newly generated swipe and show it.
+    mutating func appendSwipe(_ text: String, sendDate newDate: String) {
+        var swipes = self.swipes ?? [mes]
+        var info = raw[Key.swipeInfo]?.arrayValue ?? []
+        // Older or app-written messages may lack swipe_info; pad it for the existing swipes.
+        while info.count < swipes.count {
+            info.append(Self.swipeInfoEntry(sendDate: sendDate, extra: extra))
+        }
+        swipes.append(text)
+        info.append(Self.swipeInfoEntry(sendDate: newDate, extra: [:]))
+        self.swipes = swipes
+        raw[Key.swipeInfo] = .array(info)
+        swipeID = swipes.count - 1
+        mes = text
+        sendDate = newDate
+        extra = [:]
+    }
+
+    private static func swipeInfoEntry(sendDate: String, extra: [String: JSONValue]) -> JSONValue {
+        .object([Key.sendDate: .string(sendDate), Key.extra: .object(extra)])
     }
 }
 
@@ -477,5 +558,56 @@ struct STWorldInfoEntry: Codable, Identifiable, Hashable {
         case scanDepth, caseSensitive, matchWholeWords, useGroupScoring
         case automationID = "automationId"
         case role, sticky, cooldown, delay
+    }
+}
+// MARK: - Chat File
+
+/// Layout of a SillyTavern chat file: an optional metadata header line followed by messages.
+enum STChatFile {
+    /// Split the lines returned by `/api/chats/get` or `/api/chats/group/get`.
+    ///
+    /// A header is a first line with no `mes` field (it holds `user_name`,
+    /// `character_name`, `create_date` and `chat_metadata`). Group chat files
+    /// may have no header, so the first line is only removed when it is one.
+    /// Earlier versions of this app wrote a placeholder message named "h" in
+    /// place of the header; that is dropped too, and a real header is written
+    /// on the next save.
+    static func split(_ lines: [JSONValue]) -> (header: [String: JSONValue]?, messages: [STChatMessage]) {
+        var objects = lines.compactMap(\.objectValue)
+        var header: [String: JSONValue]?
+        if let first = objects.first {
+            if first["mes"] == nil {
+                header = first
+                objects.removeFirst()
+            } else if isLegacyPlaceholderHeader(first) {
+                objects.removeFirst()
+            }
+        }
+        return (header, objects.map(STChatMessage.init(raw:)))
+    }
+
+    /// The lines to send to `/api/chats/save` or `/api/chats/group/save`.
+    static func lines(header: [String: JSONValue]?, messages: [STChatMessage]) -> [JSONValue] {
+        (header.map { [JSONValue.object($0)] } ?? []) + messages.map { .object($0.jsonObject) }
+    }
+
+    /// A header for a chat file that doesn't have one yet, in SillyTavern's format.
+    static func newHeader(userName: String, characterName: String, date: Date = Date()) -> [String: JSONValue] {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd@HH'h'mm'm'ss's'"
+        return [
+            "user_name": .string(userName),
+            "character_name": .string(characterName),
+            "create_date": .string(fmt.string(from: date)),
+            "chat_metadata": .object([:]),
+        ]
+    }
+
+    private static func isLegacyPlaceholderHeader(_ object: [String: JSONValue]) -> Bool {
+        object["name"]?.stringValue == "h"
+            && object["is_system"]?.boolValue == true
+            && (object["mes"]?.stringValue ?? "").isEmpty
+            && (object["send_date"]?.stringValue ?? "").isEmpty
     }
 }

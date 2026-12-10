@@ -1,3 +1,4 @@
+import Observation
 import Foundation
 
 // MARK: - Image Cache Utility
@@ -42,10 +43,37 @@ final class STImageCache {
         try? data.write(to: diskDir.appendingPathComponent(sanitize(key)), options: .atomic)
     }
 
+    func remove(for key: String) {
+        cache.removeObject(forKey: key as NSString)
+        try? FileManager.default.removeItem(at: diskDir.appendingPathComponent(sanitize(key)))
+    }
+
     func clear() {
         cache.removeAllObjects()
         try? FileManager.default.removeItem(at: diskDir)
         try? FileManager.default.createDirectory(at: diskDir, withIntermediateDirectories: true)
+    }
+}
+
+// MARK: - Avatar revisions
+
+/// Bumped when an avatar image changes on the server, so image views reload it
+/// instead of showing the cached copy.
+@Observable
+final class STAvatarRevisions {
+    static let shared = STAvatarRevisions()
+    private(set) var revisions: [String: Int] = [:]
+
+    func revision(for avatar: String?) -> Int {
+        guard let avatar else { return 0 }
+        return revisions[avatar] ?? 0
+    }
+
+    func bump(_ avatar: String) {
+        for prefix in ["thumb_", "circ_", "full_"] {
+            STImageCache.shared.remove(for: prefix + avatar)
+        }
+        revisions[avatar, default: 0] += 1
     }
 }
 

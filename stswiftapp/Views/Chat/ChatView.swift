@@ -189,10 +189,15 @@ struct ChatView: View {
     let character: STCharacter; let chat: STChat?
     @State private var viewModel: ChatViewModel
     @State private var inputText = ""
+    @State private var didStartNewChat = false
     @Environment(STAppViewModel.self) private var appViewModel
 
-    init(character: STCharacter, chat: STChat?) {
-        self.character = character; self.chat = chat
+    /// When set, the view starts a new chat opening with this greeting
+    /// (0 = first message, 1… = alternate greetings) instead of loading `chat`.
+    let newChatGreeting: Int?
+
+    init(character: STCharacter, chat: STChat?, newChatGreeting: Int? = nil) {
+        self.character = character; self.chat = chat; self.newChatGreeting = newChatGreeting
         _viewModel = State(initialValue: ChatViewModel(character: character, chat: chat))
     }
 
@@ -253,7 +258,7 @@ struct ChatView: View {
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                NavigationLink { CharacterDetailView(character: character) } label: {
+                NavigationLink { CharacterProfileView(character: character) } label: {
                     HStack(spacing: 8) {
                         STAuthCircularImage(avatar: character.avatar, name: character.name, size: 28)
                         Text(character.name).font(.subheadline.weight(.semibold))
@@ -271,7 +276,15 @@ struct ChatView: View {
         }
         .task {
             viewModel.personaDescription = appViewModel.activePersonaDescription
-            await viewModel.loadMessages()
+            if let greeting = newChatGreeting {
+                // .task runs again when the view reappears; start the new chat only once.
+                if !didStartNewChat {
+                    didStartNewChat = true
+                    viewModel.startNewChat(greeting: greeting)
+                }
+            } else {
+                await viewModel.loadMessages()
+            }
         }
         .sheet(isPresented: $viewModel.showConversationPicker) {
             ConversationPickerSheet(viewModel: viewModel)
@@ -337,6 +350,13 @@ final class ChatViewModel {
     var showConversationPicker = false
     private let client = STAPIClient.shared; private var streamingTask: Task<Void, Never>?
 
+    /// The chat file's metadata line (`chat_metadata`, `create_date`, …), written back unchanged on save.
+    private var chatHeader: [String: JSONValue]?
+    /// Set when an existing chat failed to load, so a save can't overwrite it with a partial history.
+    private var loadFailed = false
+    /// Saves run one after another, so an older snapshot can never land after a newer one.
+    private var saveChain: Task<Void, Never>?
+
     /// Persona description injected into the system prompt.
     var personaDescription: String = ""
 
@@ -370,6 +390,7 @@ final class ChatViewModel {
             chatMetadata: nil
         )
         messages = []
+        chatHeader = nil
         showConversationPicker = false
         Task { await loadMessages() }
     }
@@ -418,13 +439,7 @@ final class ChatViewModel {
                 return
             }
             // No existing conversations — show the character's first message
-            if !character.firstMes.isEmpty {
-                messages = [STChatMessage(
-                    name: character.name, isUser: false, isSystem: false,
-                    sendDate: character.createDate ?? ISO8601DateFormatter().string(from: Date()),
-                    mes: character.firstMes, extra: [:], swipes: nil, swipeID: nil
-                )]
-            }
+            if let greeting = greetingMessage() { messages = [greeting] }
             isLoading = false
             return
         }
@@ -435,21 +450,28 @@ final class ChatViewModel {
         let avatarURL = chat?.avatar ?? character.avatar
         chatLog("Loading messages for \(self.character.name) — chat: \(chat?.fileName ?? "nil") avatar: \(avatarURL)")
         do {
+            // A chat file that doesn't exist yet comes back as `{}`, not an array.
+            let response: JSONValue
             if let group = chat?.group {
-                let msg: [STChatMessage] = try await client.postArray("/api/chats/group/get", body: ["id": group]); messages = Array(msg.dropFirst())
+                response = try await client.post("/api/chats/group/get", body: ["id": group])
             } else if let c = chat {
                 let clean = c.fileName.replacingOccurrences(of: ".jsonl", with: "")
-                let msg: [STChatMessage] = try await client.postArray("/api/chats/get", body: ["avatar_url": avatarURL, "file_name": clean]); messages = Array(msg.dropFirst())
+                response = try await client.post("/api/chats/get", body: ["avatar_url": avatarURL, "file_name": clean])
+            } else {
+                response = .array([])
             }
+            let lines = response.arrayValue ?? []
+            let file = STChatFile.split(lines)
+            chatHeader = file.header
+            messages = file.messages
+            loadFailed = false
             // If chat is empty (new chat), show first message
-            if messages.isEmpty && !character.firstMes.isEmpty {
-                messages = [STChatMessage(
-                    name: character.name, isUser: false, isSystem: false,
-                    sendDate: character.createDate ?? ISO8601DateFormatter().string(from: Date()),
-                    mes: character.firstMes, extra: [:], swipes: nil, swipeID: nil
-                )]
-            }
-        } catch { errorMessage = error.localizedDescription }
+            if messages.isEmpty, let greeting = greetingMessage() { messages = [greeting] }
+        } catch {
+            loadFailed = true
+            errorMessage = error.localizedDescription
+        }
+        isLoading = false
     }
 
     func sendMessage(_ text: String, characterName: String, userName: String = "User") async {
@@ -501,25 +523,14 @@ final class ChatViewModel {
                     case .swipe:
                         // Append to swipes array on the last message (replace element for @Observable)
                         if let lastIdx = messages.indices.last {
-                            var last = messages[lastIdx]
-                            var swipes = last.swipes ?? [last.mes]
-                            swipes.append(full)
-                            last.mes = full
-                            last.swipes = swipes
-                            last.swipeID = swipes.count - 1
-                            // Replace in array to trigger @Observable update
-                            messages[lastIdx] = STChatMessage(
-                                name: last.name, isUser: last.isUser, isSystem: last.isSystem,
-                                sendDate: last.sendDate, mes: full,
-                                extra: last.extra, swipes: swipes, swipeID: swipes.count - 1
-                            )
+                            messages[lastIdx].appendSwipe(full, sendDate: now)
                         }
                     case .impersonate:
                         break // handled separately via impersonateText callback
                     }
                     streamedText = ""
                     chatLog("Message received: \(full.prefix(50))...")
-                    Task { await save() }
+                    save()
                 }
             }
         }
@@ -546,7 +557,8 @@ final class ChatViewModel {
         guard currentID > 0, currentID - 1 < swipes.count else { return }
         let newID = currentID - 1
         // Replace in array to trigger @Observable update
-        messages[idx] = rebuild(msg, mes: swipes[newID], swipes: swipes, swipeID: newID)
+        messages[idx].selectSwipe(newID)
+        save()
     }
 
     /// Swipe right (next alternate or generate new) on the last AI message
@@ -558,7 +570,8 @@ final class ChatViewModel {
         chatLog("swipeRight: idx=\(idx) currentID=\(currentID) swipes.count=\(swipes.count)")
         if currentID + 1 < swipes.count {
             let newID = currentID + 1
-            messages[idx] = rebuild(msg, mes: swipes[newID], swipes: swipes, swipeID: newID)
+            messages[idx].selectSwipe(newID)
+            save()
             chatLog("swipeRight: showing alternate \(newID)")
         } else if currentID + 1 >= swipes.count {
             chatLog("swipeRight: generating new swipe")
@@ -567,14 +580,31 @@ final class ChatViewModel {
         }
     }
 
-    /// Return a fresh STChatMessage copy — needed so @Observable picks up the mutation.
-    private func rebuild(_ m: STChatMessage, mes: String, swipes: [String], swipeID: Int) -> STChatMessage {
-        STChatMessage(name: m.name, isUser: m.isUser, isSystem: m.isSystem,
-                      sendDate: m.sendDate, mes: mes, extra: m.extra,
-                      swipes: swipes, swipeID: swipeID)
+    // MARK: - New Chat
+
+    /// Which greeting a new chat opens with: 0 is the first message, 1… the alternate greetings.
+    var greetingIndex = 0
+
+    /// The opening message for an empty chat. Like SillyTavern, alternate greetings are
+    /// stored as swipes of the first message, so the user can swipe between them.
+    private func greetingMessage() -> STChatMessage? {
+        let greetings = ([character.firstMes] + character.alternateGreetings).filter { !$0.isEmpty }
+        guard !greetings.isEmpty else { return nil }
+        let index = min(max(greetingIndex, 0), greetings.count - 1)
+        var message = STChatMessage(
+            name: character.name, isUser: false, isSystem: false,
+            sendDate: ISO8601DateFormatter().string(from: Date()),
+            mes: greetings[0], extra: [:], swipes: greetings, swipeID: 0
+        )
+        message.selectSwipe(index)
+        return message
     }
 
-    // MARK: - New Chat
+    /// Start a new chat that opens with greeting `index` (see `greetingIndex`).
+    func startNewChat(greeting index: Int) {
+        greetingIndex = index
+        startNewChat()
+    }
 
     func startNewChat() {
         let df = DateFormatter()
@@ -583,6 +613,8 @@ final class ChatViewModel {
         let clean = newName.replacingOccurrences(of: ".jsonl", with: "")
 
         messages = []
+        chatHeader = nil
+        loadFailed = false
         chat = STChat(fileName: newName, fileID: clean, fileSize: nil, avatar: character.avatar, group: nil, mes: nil, lastMes: nil, chatItems: nil, chatMetadata: nil)
         streamedText = ""
         isStreaming = false
@@ -591,8 +623,11 @@ final class ChatViewModel {
         Task {
             // Initialize new chat on server
             let _ = try? await client.postRaw("/api/chats/get", body: ["ch_name": character.name, "file_name": clean, "avatar_url": character.avatar])
-            // Update character's active chat to new file
-            let _ = try? await client.postRaw("/api/characters/edit", body: ["avatar_url": character.avatar, "chat": clean])
+            // Make the new file the character's active chat. (edit-attribute changes only
+            // this field; /edit would clear every field it isn't sent.)
+            let _ = try? await client.postRaw("/api/characters/edit-attribute", body: [
+                "avatar_url": character.avatar, "ch_name": character.name, "field": "chat", "value": clean,
+            ])
             await loadMessages()
         }
     }
@@ -654,7 +689,7 @@ final class ChatViewModel {
         let deletedIDs = Set(messages[index...].map(\.id))
         messages.removeSubrange(index...)
         if let editingMessageID, deletedIDs.contains(editingMessageID) { self.editingMessageID = nil }
-        Task { await save() }
+        save()
     }
 
     func beginEditing(_ message: STChatMessage) {
@@ -663,13 +698,9 @@ final class ChatViewModel {
 
     func saveEdit(_ message: STChatMessage, newText: String) {
         guard let index = messages.firstIndex(where: { $0.id == message.id }) else { return }
-        messages[index] = STChatMessage(
-            name: message.name, isUser: message.isUser, isSystem: message.isSystem,
-            sendDate: message.sendDate, mes: newText,
-            extra: message.extra, swipes: message.swipes, swipeID: message.swipeID
-        )
+        messages[index].setText(newText)
         editingMessageID = nil
-        Task { await save() }
+        save()
     }
 
     func cancelEdit() {
@@ -680,19 +711,33 @@ final class ChatViewModel {
         struct C: Codable { let delta: D }; struct D: Codable { let content: String? }; struct R: Codable { let choices: [C] }
         guard let j = d.data(using: .utf8), let r = try? JSONDecoder().decode(R.self, from: j), let c = r.choices.first?.delta.content else { return "" }; return c
     }
-    private func save() async {
+    /// Queue a save of the current chat. The snapshot is taken now and saves run in order,
+    /// so the server always ends up with the latest state.
+    private func save() {
         guard !messages.isEmpty, let c = chat else { return }
-        chatLog("Saving \(self.messages.count) messages to chat \(c.fileName)")
-        let h = STChatMessage(name: "h", isUser: false, isSystem: true, sendDate: "", mes: "", extra: [:], swipes: nil, swipeID: nil)
-        let av = c.avatar ?? character.avatar
-        do {
-            if let g = c.group {
-                let _ = try await client.postRaw("/api/chats/group/save", body: STSaveGroupChatBody(id: g, chat: [h] + messages))
-            } else {
-                let clean = c.fileName.replacingOccurrences(of: ".jsonl", with: "")
-                let _ = try await client.postRaw("/api/chats/save", body: STSaveChatBody(avatar_url: av, file_name: clean, chat: [h] + messages))
-            }
-        } catch { errorMessage = "Save failed: \(error.localizedDescription)" }
+        guard !loadFailed else {
+            errorMessage = "This chat didn't load, so changes weren't saved to avoid overwriting it. Reopen the chat and try again."
+            return
+        }
+        if chatHeader == nil && c.group == nil {
+            let userName = messages.last(where: { $0.isUser })?.name ?? "User"
+            chatHeader = STChatFile.newHeader(userName: userName, characterName: character.name)
+        }
+        let lines = STChatFile.lines(header: chatHeader, messages: messages)
+        let avatar = c.avatar ?? character.avatar
+        let previous = saveChain
+        saveChain = Task {
+            await previous?.value
+            chatLog("Saving \(lines.count) lines to chat \(c.fileName)")
+            do {
+                if let g = c.group {
+                    let _ = try await client.postRaw("/api/chats/group/save", body: STSaveGroupChatBody(id: g, chat: lines))
+                } else {
+                    let clean = c.fileName.replacingOccurrences(of: ".jsonl", with: "")
+                    let _ = try await client.postRaw("/api/chats/save", body: STSaveChatBody(avatar_url: avatar, file_name: clean, chat: lines))
+                }
+            } catch { errorMessage = "Save failed: \(error.localizedDescription)" }
+        }
     }
     private func loadAPIConfig() -> STAPIConfig? {
         let store = SettingsStore.shared
@@ -877,6 +922,6 @@ struct STGenerateRequest: Codable {
     }
 }
 struct STPromptMessage: Codable { let role: String; let content: String }
-struct STSaveChatBody: Codable { let avatar_url: String; let file_name: String; let chat: [STChatMessage] }
-struct STSaveGroupChatBody: Codable { let id: String; let chat: [STChatMessage] }
+struct STSaveChatBody: Codable { let avatar_url: String; let file_name: String; let chat: [JSONValue] }
+struct STSaveGroupChatBody: Codable { let id: String; let chat: [JSONValue] }
 struct EmptyBody: Codable {}

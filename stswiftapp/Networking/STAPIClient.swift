@@ -16,6 +16,7 @@ enum STAPIError: Error, LocalizedError {
     case csrfFailed
     case loginFailed(String)
     case streamingError(String)
+    case serverMessage(String)
 
     var errorDescription: String? {
         switch self {
@@ -30,6 +31,7 @@ enum STAPIError: Error, LocalizedError {
         case .csrfFailed: return "Failed to obtain CSRF token"
         case .loginFailed(let msg): return "Login failed: \(msg)"
         case .streamingError(let msg): return "Streaming error: \(msg)"
+        case .serverMessage(let msg): return msg
         }
     }
 }
@@ -170,6 +172,12 @@ final class STAPIClient: NSObject, @unchecked Sendable {
 
     /// POST with raw body, returns raw Data.
     func postRaw<B: Encodable>(_ path: String, body: B?) async throws -> Data {
+        try await postForResponse(path, body: body).data
+    }
+
+    /// POST returning the body and the HTTP response (for endpoints whose headers
+    /// matter, such as file downloads with Content-Disposition).
+    func postForResponse<B: Encodable>(_ path: String, body: B?) async throws -> (data: Data, response: HTTPURLResponse) {
         guard !serverURL.isEmpty else { throw STAPIError.notConfigured }
         guard let url = URL(string: "\(serverURL)\(path)") else {
             throw STAPIError.invalidURL
@@ -189,10 +197,9 @@ final class STAPIClient: NSObject, @unchecked Sendable {
             throw STAPIError.networkError(NSError(domain: "", code: -1))
         }
         logger.debug("POST \(path) -> \(httpResp.statusCode)")
-        Logger(subsystem: "com.stswiftapp", category: "API").log("POST \(path) -> \(httpResp.statusCode)")
 
         switch httpResp.statusCode {
-        case 200...299: return data
+        case 200...299: return (data, httpResp)
         case 401: throw STAPIError.unauthorized
         case 403:
             // Try refreshing CSRF token
@@ -283,6 +290,36 @@ final class STAPIClient: NSObject, @unchecked Sendable {
             throw STAPIError.forbidden
         case 404: throw STAPIError.notFound
         default: throw STAPIError.serverError(httpResp.statusCode)
+        }
+    }
+
+    /// POST a multipart form built with `STMultipartForm`. `path` may include a query string.
+    func postForm(_ path: String, form: STMultipartForm) async throws -> Data {
+        guard !serverURL.isEmpty else { throw STAPIError.notConfigured }
+        guard let url = URL(string: "\(serverURL)\(path)") else { throw STAPIError.invalidURL }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue(form.contentType, forHTTPHeaderField: "Content-Type")
+        req = authHandler.applyAuth(to: req)
+        req.httpBody = form.body
+
+        let (data, response) = try await urlSession.data(for: req)
+        guard let httpResp = response as? HTTPURLResponse else {
+            throw STAPIError.networkError(NSError(domain: "", code: -1))
+        }
+        logger.debug("POST form \(path) -> \(httpResp.statusCode)")
+        switch httpResp.statusCode {
+        case 200...299: return data
+        case 401: throw STAPIError.unauthorized
+        case 403:
+            try? await fetchCSRFToken()
+            throw STAPIError.forbidden
+        case 404: throw STAPIError.notFound
+        default:
+            if let text = String(data: data, encoding: .utf8), !text.isEmpty, text.count < 300 {
+                throw STAPIError.serverMessage(text)
+            }
+            throw STAPIError.serverError(httpResp.statusCode)
         }
     }
 

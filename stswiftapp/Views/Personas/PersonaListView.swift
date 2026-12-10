@@ -12,9 +12,6 @@ final class PersonaListViewModel {
     var errorMessage: String?
     var selectedPersonaId: String? // The currently active persona's avatarId
 
-    /// Full parsed settings dict (top-level keys like power_user, etc.)
-    private var settingsJSON: [String: Any] = [:]
-
     private let client = STAPIClient.shared
 
     // MARK: - Load
@@ -38,14 +35,11 @@ final class PersonaListViewModel {
     }
 
     private func loadSettings() async throws {
-        let data = try await client.postRaw("/api/settings/get", body: Optional<String>.none)
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let settingsStr = json["settings"] as? String,
-              let settingsData = settingsStr.data(using: .utf8),
-              let settings = try JSONSerialization.jsonObject(with: settingsData) as? [String: Any] else {
-            throw STAPIError.decodingFailed(NSError(domain: "", code: -1))
-        }
-        settingsJSON = settings
+        apply(settings: try await SettingsStore.shared.fetchServerSettings().settings)
+    }
+
+    /// Refresh the persona list from a settings object.
+    private func apply(settings: [String: Any]) {
 
         let powerUser = settings["power_user"] as? [String: Any] ?? [:]
         let personasDict = powerUser["personas"] as? [String: Any] ?? [:]
@@ -78,36 +72,46 @@ final class PersonaListViewModel {
 
     // MARK: - Save settings
 
-    func saveSettings() async throws {
-        var powerUser = settingsJSON["power_user"] as? [String: Any] ?? [:]
+    /// Change the server's settings and refresh the list from the result. Only the
+    /// keys `mutate` touches change, so personas added or edited elsewhere are kept.
+    private func updateSettings(_ mutate: @escaping (inout [String: Any]) -> Void) async throws {
+        let saved = try await SettingsStore.shared.updateServerSettings(mutate)
+        apply(settings: saved)
+    }
 
-        // Rebuild personas and persona_descriptions dicts
-        var personasDict: [String: String] = [:]
-        var descriptionsDict: [String: [String: Any]] = [:]
+    /// Write one persona's name and description, keeping any other fields
+    /// SillyTavern stores for it (such as `connections`).
+    static func write(_ p: STPersona, into settings: inout [String: Any]) {
+        var powerUser = settings["power_user"] as? [String: Any] ?? [:]
+        var names = powerUser["personas"] as? [String: Any] ?? [:]
+        var descriptions = powerUser["persona_descriptions"] as? [String: Any] ?? [:]
+        names[p.avatarId] = p.name
+        var entry = descriptions[p.avatarId] as? [String: Any] ?? ["connections": [Any]()]
+        entry["description"] = p.description
+        entry["title"] = p.title
+        entry["position"] = p.position
+        entry["depth"] = p.depth
+        entry["role"] = p.role
+        entry["lorebook"] = p.lorebook
+        descriptions[p.avatarId] = entry
+        powerUser["personas"] = names
+        powerUser["persona_descriptions"] = descriptions
+        settings["power_user"] = powerUser
+    }
 
-        for p in personas {
-            personasDict[p.avatarId] = p.name
-            descriptionsDict[p.avatarId] = [
-                "description": p.description,
-                "title": p.title,
-                "position": p.position,
-                "depth": p.depth,
-                "role": p.role,
-                "lorebook": p.lorebook,
-                "connections": (settingsJSON["power_user"] as? [String: Any])
-                    .flatMap { $0["persona_descriptions"] as? [String: Any] }
-                    .flatMap { $0[p.avatarId] as? [String: Any] }
-                    .flatMap { $0["connections"] } ?? [],
-            ]
+    /// Remove one persona, as SillyTavern does when its avatar is deleted.
+    static func remove(avatarId: String, from settings: inout [String: Any]) {
+        var powerUser = settings["power_user"] as? [String: Any] ?? [:]
+        var names = powerUser["personas"] as? [String: Any] ?? [:]
+        var descriptions = powerUser["persona_descriptions"] as? [String: Any] ?? [:]
+        names[avatarId] = nil
+        descriptions[avatarId] = nil
+        powerUser["personas"] = names
+        powerUser["persona_descriptions"] = descriptions
+        if powerUser["default_persona"] as? String == avatarId {
+            powerUser["default_persona"] = NSNull()
         }
-
-        powerUser["personas"] = personasDict
-        powerUser["persona_descriptions"] = descriptionsDict
-        settingsJSON["power_user"] = powerUser
-
-        // SillyTavern expects the raw settings JSON as the request body
-        let rawBody = try JSONSerialization.data(withJSONObject: settingsJSON)
-        let _ = try await client.postRawData("/api/settings/save", rawBody: rawBody)
+        settings["power_user"] = powerUser
     }
 
     // MARK: - CRUD
@@ -146,9 +150,8 @@ final class PersonaListViewModel {
                 lorebook: "",
                 isDefault: false
             )
-            personas.append(persona)
-            try await saveSettings()
-            await loadPersonas() // Refresh to get any server-side changes
+            try await updateSettings { Self.write(persona, into: &$0) }
+            await loadPersonas() // Refresh the avatar list too
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -158,7 +161,7 @@ final class PersonaListViewModel {
         if let idx = personas.firstIndex(where: { $0.avatarId == persona.avatarId }) {
             personas[idx] = persona
             do {
-                try await saveSettings()
+                try await updateSettings { Self.write(persona, into: &$0) }
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -172,33 +175,30 @@ final class PersonaListViewModel {
             let _ = try await client.post("/api/avatars/delete", body: body) as [String: String]
             availableAvatars.removeAll { $0 == persona.avatarId }
             personas.removeAll { $0.avatarId == persona.avatarId }
-            try await saveSettings()
+            try await updateSettings { Self.remove(avatarId: persona.avatarId, from: &$0) }
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
     func setDefaultPersona(_ persona: STPersona) async {
-        var powerUser = settingsJSON["power_user"] as? [String: Any] ?? [:]
-        powerUser["default_persona"] = persona.avatarId
-        settingsJSON["power_user"] = powerUser
-
         // Update local state
         for i in personas.indices { personas[i].isDefault = (personas[i].avatarId == persona.avatarId) }
         do {
-            let rawBody = try JSONSerialization.data(withJSONObject: settingsJSON)
-            let _ = try await client.postRawData("/api/settings/save", rawBody: rawBody)
+            try await updateSettings { settings in
+                var powerUser = settings["power_user"] as? [String: Any] ?? [:]
+                powerUser["default_persona"] = persona.avatarId
+                settings["power_user"] = powerUser
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
     func selectPersona(_ persona: STPersona) async {
-        settingsJSON["user_avatar"] = persona.avatarId
         selectedPersonaId = persona.avatarId
         do {
-            let rawBody = try JSONSerialization.data(withJSONObject: settingsJSON)
-            let _ = try await client.postRawData("/api/settings/save", rawBody: rawBody)
+            try await updateSettings { $0["user_avatar"] = persona.avatarId }
         } catch {
             errorMessage = error.localizedDescription
         }

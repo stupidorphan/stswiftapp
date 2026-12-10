@@ -29,13 +29,17 @@ struct MainTabView: View {
                 .tabItem { Label("Chats", systemImage: "bubble.left.and.bubble.right") }
                 .tag(0)
 
+            CharacterLibraryView()
+                .tabItem { Label("Characters", systemImage: "person.crop.rectangle.stack") }
+                .tag(1)
+
             GroupListView()
                 .tabItem { Label("Groups", systemImage: "person.3") }
-                .tag(1)
+                .tag(2)
 
             SettingsView()
                 .tabItem { Label("Settings", systemImage: "gear") }
-                .tag(2)
+                .tag(3)
         }
     }
 }
@@ -125,8 +129,8 @@ final class HomeViewModel {
 
     func deleteCharacter(_ character: STCharacter) async {
         do {
-            let body = STCharacterDeleteBody(avatar_url: character.avatar, delete_chats: true)
-            let _: [String: String] = try await client.post("/api/characters/delete", body: body)
+            // The server answers "OK" as plain text, so don't decode the response.
+            try await STCharacterService.shared.delete(avatar: character.avatar, deleteChats: true)
             await loadAll()
         } catch {
             errorMessage = error.localizedDescription
@@ -150,32 +154,13 @@ final class HomeViewModel {
             return
         }
 
-        let mimeType = ext == "png" ? "image/png" : "application/json"
-        let body = STCharacterImportBody(file_type: ext, user_name: "User")
-
         do {
-            let _ = try await client.uploadMultipart(
-                "/api/characters/import",
-                body: body,
-                fileData: fileData,
-                fileName: url.lastPathComponent,
-                mimeType: mimeType
-            )
+            _ = try await STCharacterService.shared.importFile(fileData, fileName: url.lastPathComponent, fileType: ext)
             await loadAll()
         } catch {
             errorMessage = error.localizedDescription
         }
     }
-}
-
-struct STCharacterDeleteBody: Codable {
-    let avatar_url: String
-    let delete_chats: Bool
-}
-
-struct STCharacterImportBody: Encodable {
-    let file_type: String
-    let user_name: String
 }
 
 struct HomeView: View {
@@ -222,7 +207,7 @@ struct HomeView: View {
                 Button("OK") {}
             } message: { Text(viewModel.errorMessage ?? "") }
             .navigationDestination(isPresented: $showCreateCharacter) {
-                CharacterEditView()
+                CharacterEditorView(mode: .create)
             }
             .toolbar {
                 ToolbarItem(placement: .principal) {

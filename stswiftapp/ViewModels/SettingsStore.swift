@@ -44,6 +44,32 @@ final class SettingsStore {
         }
     }
 
+    /// Where SillyTavern stores the active preset's name for the current API, as a
+    /// managed-values key (see `managedValues()`). Text Completion keeps it nested, so it isn't handled.
+    private var activePresetKey: String? {
+        switch presetKeyForSource {
+        case "openai": return Self.oaiPrefix + "preset_settings_openai"
+        case "kobold": return "preset_settings"
+        case "novel": return "preset_settings_novel"
+        default: return nil
+        }
+    }
+
+    /// The `oai_settings` key holding the selected model for a Chat Completion source.
+    /// SillyTavern keeps one per provider (`custom_model`, `claude_model`, …).
+    static func modelKey(for source: String) -> String {
+        switch source {
+        case "makersuite": return "google_model"
+        default: return "\(source)_model"
+        }
+    }
+
+    /// The model stored on the server for `source`, from the last loaded settings.
+    func storedModel(for source: String) -> String {
+        let oai = settingsJSON["oai_settings"] as? [String: Any] ?? [:]
+        return oai[Self.modelKey(for: source)] as? String ?? ""
+    }
+
     // Per-panel state
     var temperature: Double = 0.7
     var maxTokens: Int = 200
@@ -110,6 +136,11 @@ final class SettingsStore {
 
     // Debounce
     private var saveTask: Task<Void, Never>?
+    /// Server writes run one at a time, each on top of the previous one's result.
+    private var settingsWriteChain: Task<Void, Never>?
+    /// The app-managed values as last loaded from or saved to the server. A save only
+    /// writes the values that differ from this, so it can't undo changes made elsewhere.
+    private var baseline: [String: Any] = [:]
     private let client = STAPIClient.shared
     private let logger = Logger(subsystem: "com.stswiftapp", category: "SettingsStore")
 
@@ -125,23 +156,53 @@ final class SettingsStore {
 
     // MARK: - Load
 
+    /// Fetch `/api/settings/get` and return the full response plus the parsed settings object.
+    func fetchServerSettings() async throws -> (response: [String: Any], settings: [String: Any]) {
+        let data = try await client.postRaw("/api/settings/get", body: EmptyBody())
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let settingsStr = json["settings"] as? String,
+              let settingsData = settingsStr.data(using: .utf8),
+              let parsed = try JSONSerialization.jsonObject(with: settingsData) as? [String: Any] else {
+            throw STAPIError.decodingFailed(NSError(domain: "SettingsStore", code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Unexpected settings format from server"]))
+        }
+        return (json, unpackSettings(parsed))
+    }
+
+    /// Change the server's settings without losing anything else in them.
+    ///
+    /// Fetches the latest settings, applies `mutate`, and saves the result, so changes
+    /// made in the web UI or elsewhere in the app since the last load are kept.
+    /// Calls run one at a time. Every writer of `/api/settings/save` should go through here.
+    @MainActor
+    @discardableResult
+    func updateServerSettings(_ mutate: @escaping (inout [String: Any]) -> Void) async throws -> [String: Any] {
+        let previous = settingsWriteChain
+        let client = self.client
+        let write = Task { () async throws -> [String: Any] in
+            await previous?.value
+            var settings = try await self.fetchServerSettings().settings
+            mutate(&settings)
+            let body = try JSONSerialization.data(withJSONObject: settings)
+            _ = try await client.postRawData("/api/settings/save", rawBody: body)
+            return settings
+        }
+        settingsWriteChain = Task { _ = try? await write.value }
+        let saved = try await write.value
+        settingsJSON = saved
+        return saved
+    }
+
     @MainActor
     func load() async {
         isLoading = true
         errorMessage = nil
         do {
-            let data = try await client.postRaw("/api/settings/get", body: EmptyBody())
-            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                throw STAPIError.decodingFailed(NSError(domain: "", code: -1))
-            }
-            if let settingsStr = json["settings"] as? String,
-               let settingsData = settingsStr.data(using: .utf8),
-               let parsed = try? JSONSerialization.jsonObject(with: settingsData) as? [String: Any] {
-                let unpacked = unpackSettings(parsed)
-                settingsJSON = unpacked
-                print("[Settings] Loaded keys: \(unpacked.keys.sorted().joined(separator: ", "))")
-                hydrate(from: unpacked)
-            }
+            let (json, unpacked) = try await fetchServerSettings()
+            settingsJSON = unpacked
+            logger.debug("Loaded settings keys: \(unpacked.keys.sorted().joined(separator: ", "))")
+            hydrate(from: unpacked)
+            baseline = managedValues()
             // Load all preset types
             var allPresets: [String: [String]] = [:]
             var allContents: [String: [Any]] = [:]
@@ -161,9 +222,16 @@ final class SettingsStore {
         isLoading = false
     }
 
-    private func hydrate(from json: [String: Any]) {
+    func hydrate(from json: [String: Any]) {
         // Settings are nested under oai_settings (SillyTavern's format)
         let oai = json["oai_settings"] as? [String: Any] ?? json
+        defer {
+            // After chatCompletionSource is set, so the right key is read.
+            if let key = activePresetKey {
+                let value = key.hasPrefix(Self.oaiPrefix) ? oai[String(key.dropFirst(Self.oaiPrefix.count))] : json[key]
+                selectedPreset = value as? String ?? ""
+            }
+        }
 
         temperature = (oai["temp_openai"] as? Double) ?? (json["temperature"] as? Double) ?? 0.7
         maxTokens = (oai["openai_max_tokens"] as? Int) ?? (json["max_tokens"] as? Int) ?? 200
@@ -172,13 +240,13 @@ final class SettingsStore {
         topK = (oai["top_k_openai"] as? Int) ?? (json["top_k"] as? Int) ?? 0
         frequencyPenalty = (oai["freq_pen_openai"] as? Double) ?? (json["frequency_penalty"] as? Double) ?? 0.0
         presencePenalty = (oai["pres_pen_openai"] as? Double) ?? (json["presence_penalty"] as? Double) ?? 0.0
-        repetitionPenalty = (json["repetition_penalty"] as? Double) ?? 1.0
+        repetitionPenalty = (oai["repetition_penalty_openai"] as? Double) ?? (json["repetition_penalty"] as? Double) ?? 1.0
         streamEnabled = (oai["stream_openai"] as? Bool) ?? (json["stream"] as? Bool) ?? true
         seed = oai["seed"] as? Int ?? json["seed"] as? Int ?? 0
         stopSequences = (json["stop"] as? [String])?.joined(separator: ", ") ?? ""
 
         chatCompletionSource = (oai["chat_completion_source"] as? String) ?? (json["chat_completion_source"] as? String) ?? "openai"
-        model = (oai["openai_model"] as? String) ?? (oai["model"] as? String) ?? ""
+        model = (oai[Self.modelKey(for: chatCompletionSource)] as? String) ?? ""
         reverseProxy = (oai["reverse_proxy"] as? String) ?? (oai["reverse_proxy"] as? String) ?? ""
         customURL = (oai["custom_url"] as? String) ?? (oai["custom_url"] as? String) ?? ""
         proxyPassword = (oai["proxy_password"] as? String) ?? (oai["proxy_password"] as? String) ?? ""
@@ -247,35 +315,63 @@ final class SettingsStore {
         dirty = true
     }
 
+    /// Prefix for managed values stored inside `oai_settings`; other keys are top-level.
+    private static let oaiPrefix = "oai_settings."
+
+    /// The settings this screen edits, keyed as they're stored. `NSNull` means "remove the key".
+    private func managedValues() -> [String: Any] {
+        let p = Self.oaiPrefix
+        let stops = stopSequences.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        var values: [String: Any] = [
+            p + "chat_completion_source": chatCompletionSource,
+            p + Self.modelKey(for: chatCompletionSource): model,
+            p + "temp_openai": temperature,
+            p + "openai_max_tokens": maxTokens,
+            p + "max_completion_tokens": maxCompletionTokens,
+            p + "top_p_openai": topP,
+            p + "top_k_openai": topK,
+            p + "freq_pen_openai": frequencyPenalty,
+            p + "pres_pen_openai": presencePenalty,
+            p + "stream_openai": streamEnabled,
+            p + "reverse_proxy": reverseProxy,
+            p + "custom_url": customURL,
+            p + "proxy_password": proxyPassword,
+            p + "custom_include_body": customIncludeBody,
+            p + "custom_include_headers": customIncludeHeaders,
+            p + "custom_exclude_body": customExcludeBody,
+            p + "seed": seed > 0 ? seed : NSNull(),
+            p + "stop": stops.isEmpty ? NSNull() : stops,
+            p + "repetition_penalty_openai": repetitionPenalty,
+        ]
+        if let key = activePresetKey, !selectedPreset.isEmpty { values[key] = selectedPreset }
+        return values
+    }
+
+    /// Managed values that differ from `baseline`.
+    static func changedValues(_ current: [String: Any], from baseline: [String: Any]) -> [String: Any] {
+        current.filter { key, value in
+            guard let old = baseline[key] else { return true }
+            return !(value as AnyObject).isEqual(old)
+        }
+    }
+
+    /// Write `changes` (from `managedValues()`) into a settings object.
+    static func apply(_ changes: [String: Any], to settings: inout [String: Any]) {
+        var oai = settings["oai_settings"] as? [String: Any] ?? [:]
+        for (key, value) in changes {
+            if key.hasPrefix(oaiPrefix) {
+                let k = String(key.dropFirst(oaiPrefix.count))
+                oai[k] = value is NSNull ? nil : value
+            } else {
+                settings[key] = value is NSNull ? nil : value
+            }
+        }
+        settings["oai_settings"] = oai
+    }
+
     @MainActor
     private func persist() async {
-        // Build oai_settings dict — matches SillyTavern's format
-        var oai: [String: Any] = settingsJSON["oai_settings"] as? [String: Any] ?? [:]
-        oai["chat_completion_source"] = chatCompletionSource
-        oai["openai_model"] = model
-        oai["temp_openai"] = temperature
-        oai["openai_max_tokens"] = maxTokens
-        oai["max_completion_tokens"] = maxCompletionTokens
-        oai["top_p_openai"] = topP
-        oai["top_k_openai"] = topK
-        oai["freq_pen_openai"] = frequencyPenalty
-        oai["pres_pen_openai"] = presencePenalty
-        oai["stream_openai"] = streamEnabled
-        oai["reverse_proxy"] = reverseProxy
-        oai["custom_url"] = customURL
-        oai["proxy_password"] = proxyPassword
-        oai["custom_include_body"] = customIncludeBody
-        oai["custom_include_headers"] = customIncludeHeaders
-        oai["custom_exclude_body"] = customExcludeBody
-        if seed > 0 { oai["seed"] = seed }
-        let stops = stopSequences.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        if !stops.isEmpty { oai["stop"] = stops }
-
-        settingsJSON["oai_settings"] = oai
-        // Also update root-level repetition_penalty for compatibility
-        settingsJSON["repetition_penalty"] = repetitionPenalty
-        if !extensionSettings.isEmpty { settingsJSON["extensions"] = extensionSettings }
-
+        let changes = Self.changedValues(managedValues(), from: baseline)
         dirty = false
         do {
             // Save API key if provided
@@ -283,9 +379,17 @@ final class SettingsStore {
                 let keyBody = STSecretWriteBody(key: currentSecretKey, value: apiKey)
                 _ = try? await (client.post("/api/secrets/write", body: keyBody) as [String: String])
             }
-            let data = try JSONSerialization.data(withJSONObject: settingsJSON, options: [])
-            _ = try await client.postRawData("/api/settings/save", rawBody: data)
-            print("[Settings] Saved: source=\(self.chatCompletionSource) model=\(self.model)")
+            if !changes.isEmpty {
+                let saved = try await updateServerSettings { Self.apply(changes, to: &$0) }
+                baseline.merge(changes) { _, new in new }
+                // Nothing edited while saving: show the server's current values,
+                // including any changed in the web UI since the last load.
+                if !dirty {
+                    hydrate(from: saved)
+                    baseline = managedValues()
+                }
+            }
+            logger.info("Saved \(changes.count) changed settings: source=\(self.chatCompletionSource) model=\(self.model)")
         } catch {
             errorMessage = "Save failed: \(error.localizedDescription)"
             print("[Settings] Save FAILED: \(error.localizedDescription)")
@@ -313,9 +417,10 @@ final class SettingsStore {
         scheduleSave()
     }
 
+    /// Reset the API and sampling values this screen manages. Other SillyTavern
+    /// settings (personas, UI, extensions, …) are left as they are.
     @MainActor
     func factoryReset() {
-        settingsJSON = DefaultSettings.defaults
         hydrate(from: DefaultSettings.defaults)
         scheduleSave()
     }
@@ -324,6 +429,7 @@ final class SettingsStore {
 
     /// Load a preset by name for the current chat_completion_source
     func loadPreset(_ name: String) {
+        selectedPreset = name
         let key = presetKeyForSource
         guard let contents = presetContents[key] else { return }
         // Find the matching preset — contents are JSON strings
@@ -356,18 +462,36 @@ final class SettingsStore {
     }
 
     private func applyPresetValues(_ preset: [String: Any]) {
-        if let v = preset["model"] as? String { model = v }
-        if let v = preset["temperature"] as? Double, v != 0 { temperature = v }
-        if let v = preset["max_tokens"] as? Int, v != 0 { maxTokens = v }
+        // SillyTavern only applies a preset's connection (provider, model, URLs) when
+        // "Bind presets to API connections" is on, which is the default.
+        let oai = settingsJSON["oai_settings"] as? [String: Any] ?? [:]
+        applyPresetFields(preset, includeConnection: oai["bind_preset_to_connection"] as? Bool ?? true)
+        scheduleSave()
+    }
+
+    /// Copy a Chat Completion preset's values into the editable settings. Preset files
+    /// use SillyTavern's preset names (`temperature`, `openai_max_tokens`, `<source>_model`),
+    /// not the `oai_settings` names. Values the preset doesn't include are left alone.
+    func applyPresetFields(_ preset: [String: Any], includeConnection: Bool = true) {
+        if includeConnection {
+            if let v = preset["chat_completion_source"] as? String, !v.isEmpty { chatCompletionSource = v }
+            if let v = preset[Self.modelKey(for: chatCompletionSource)] as? String, !v.isEmpty { model = v }
+            else if let v = preset["model"] as? String, !v.isEmpty { model = v }
+            if let v = preset["custom_url"] as? String { customURL = v }
+            if let v = preset["reverse_proxy"] as? String { reverseProxy = v }
+        }
+        if let v = preset["temperature"] as? Double { temperature = v }
+        if let v = (preset["openai_max_tokens"] ?? preset["max_tokens"]) as? Int, v > 0 { maxTokens = v }
         if let v = preset["max_completion_tokens"] as? Int { maxCompletionTokens = v }
         if let v = preset["top_p"] as? Double { topP = v }
         if let v = preset["top_k"] as? Int { topK = v }
         if let v = preset["frequency_penalty"] as? Double { frequencyPenalty = v }
         if let v = preset["presence_penalty"] as? Double { presencePenalty = v }
         if let v = preset["repetition_penalty"] as? Double { repetitionPenalty = v }
+        if let v = preset["stream_openai"] as? Bool { streamEnabled = v }
         if let v = preset["stop"] as? [String] { stopSequences = v.joined(separator: ", ") }
-        if let v = preset["seed"] as? Int, v != 0 { seed = v }
-        scheduleSave()
+        // SillyTavern uses -1 for "random"; the app shows that as 0.
+        if let v = preset["seed"] as? Int { seed = max(v, 0) }
     }
 
     // MARK: - Import / Export
@@ -378,14 +502,24 @@ final class SettingsStore {
 
     @MainActor
     func importSettings(from data: Data) {
-        guard let imported = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let importedJSON = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             errorMessage = "Invalid settings file"
             return
         }
-        settingsJSON = settingsJSON.merging(imported) { _, new in new }
-        hydrate(from: settingsJSON)
-        scheduleSave()
-        isLoading = false
+        let imported = unpackSettings(importedJSON)
+        saveTask?.cancel()
+        savePending = true
+        Task {
+            do {
+                let saved = try await updateServerSettings { $0.merge(imported) { _, new in new } }
+                hydrate(from: saved)
+                baseline = managedValues()
+                dirty = false
+            } catch {
+                errorMessage = "Import failed: \(error.localizedDescription)"
+            }
+            savePending = false
+        }
     }
 }
 
@@ -424,7 +558,13 @@ extension SettingsStore {
         Binding(get: { self.streamEnabled }, set: { self.streamEnabled = $0; self.markDirty() })
     }
     var chatCompletionSourceBinding: Binding<String> {
-        Binding(get: { self.chatCompletionSource }, set: { self.chatCompletionSource = $0; self.markDirty() })
+        // Switching provider shows the model saved for that provider, as in SillyTavern.
+        Binding(get: { self.chatCompletionSource }, set: { source in
+            guard source != self.chatCompletionSource else { return }
+            self.chatCompletionSource = source
+            self.model = self.storedModel(for: source)
+            self.markDirty()
+        })
     }
     var modelBinding: Binding<String> {
         Binding(get: { self.model }, set: { self.model = $0; self.markDirty() })
@@ -451,7 +591,10 @@ extension SettingsStore {
         Binding(get: { self.stopSequences }, set: { self.stopSequences = $0; self.markDirty() })
     }
     var selectedPresetBinding: Binding<String> {
-        Binding(get: { self.selectedPreset }, set: { self.selectedPreset = $0; self.markDirty() })
+        // Choosing a preset applies it, as in SillyTavern.
+        Binding(get: { self.selectedPreset }, set: { name in
+            if name.isEmpty { self.selectedPreset = ""; self.markDirty() } else { self.loadPreset(name) }
+        })
     }
     var apiKeyBinding: Binding<String> {
         Binding(get: { self.apiKey }, set: { self.apiKey = $0; self.markDirty() })
