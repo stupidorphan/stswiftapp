@@ -257,3 +257,30 @@ struct DetailsParserTests {
         #expect(DetailsParser.segments(fenced) == [.text(fenced)])
     }
 }
+
+struct QuoteContrastTests {
+    let systemBlue = RGBColor(red: 0, green: 122 / 255, blue: 1)
+
+    @Test func blueQuoteOnBlueBubbleIsLightened() {
+        let fixed = systemBlue.readable(on: systemBlue, toward: .white)
+        #expect(fixed.contrast(with: systemBlue) >= 3)
+        #expect(fixed.luminance > systemBlue.luminance) // lightened toward the white text
+        #expect(fixed != .white && fixed.blue >= fixed.red) // still bluish, not plain white
+    }
+
+    @Test func readableColourIsUnchanged() {
+        let yellow = RGBColor(red: 1, green: 0.9, blue: 0.3)
+        #expect(yellow.readable(on: systemBlue) == yellow)
+    }
+
+    @Test func darkColourOnLightBackgroundIsDarkened() {
+        let paleGrey = RGBColor(red: 0.9, green: 0.9, blue: 0.92)
+        let fixed = RGBColor(red: 0.95, green: 0.95, blue: 1).readable(on: paleGrey)
+        #expect(fixed.contrast(with: paleGrey) >= 3)
+        #expect(fixed.luminance < paleGrey.luminance)
+    }
+
+    @Test func contrastMatchesWCAG() {
+        #expect(abs(RGBColor.white.contrast(with: .black) - 21) < 0.01)
+    }
+}

@@ -58,7 +58,8 @@ struct MessageBubbleView: View {
                     MarkdownText(
                         text: message.mes,
                         characterName: characterName,
-                        userName: userName
+                        userName: userName,
+                        background: message.isUser ? .blue : nil
                     )
                     .font(.body)
                     .foregroundStyle(message.isUser ? .white : .primary)

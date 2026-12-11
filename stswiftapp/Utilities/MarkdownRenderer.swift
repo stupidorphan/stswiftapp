@@ -73,6 +73,7 @@ struct MarkdownRenderer {
     static func render(
         _ text: String,
         quoteColor: Color = QuoteColorSettings.shared.quoteColor,
+        italicColor: UIColor? = .secondaryLabel,
         characterName: String = "",
         userName: String = ""
     ) -> AttributedString {
@@ -88,7 +89,7 @@ struct MarkdownRenderer {
                 )
             )
             postprocessUnderline(&attr)
-            postprocessItalic(&attr)
+            if let italicColor { postprocessItalic(&attr, color: italicColor) }
             postprocessQuotedText(&attr, quoteColor: quoteColor)
             postprocessLineBreaks(&attr)
             return attr
@@ -368,11 +369,11 @@ struct MarkdownRenderer {
 
     /// Make italic text slightly darker/dimmer than surrounding text,
     /// matching the visual convention used in most chat UIs.
-    private static func postprocessItalic(_ attr: inout AttributedString) {
+    private static func postprocessItalic(_ attr: inout AttributedString, color: UIColor) {
         for run in attr.runs {
             guard let intent = run.inlinePresentationIntent else { continue }
             if intent.contains(.emphasized) {
-                attr[run.range].foregroundColor = .secondaryLabel
+                attr[run.range].foregroundColor = color
             }
         }
     }
@@ -386,19 +387,38 @@ struct MarkdownText: View {
     var quoteColor: Color = QuoteColorSettings.shared.quoteColor
     var characterName: String = ""
     var userName: String = ""
+    /// The coloured bubble the text sits on, if any. Quotes are then shifted toward
+    /// `foreground` (the bubble's text colour) until they're readable on it, and italics keep
+    /// the text colour instead of dimming to grey.
+    var background: Color? = nil
+    var foreground: Color = .white
+
+    @Environment(\.self) private var environment
+
+    private var quote: Color {
+        guard let background else { return quoteColor }
+        return RGBColor(quoteColor.resolve(in: environment))
+            .readable(on: RGBColor(background.resolve(in: environment)),
+                      toward: RGBColor(foreground.resolve(in: environment)))
+            .color
+    }
+
+    private var italicColor: UIColor? { background == nil ? .secondaryLabel : nil }
 
     var body: some View {
         if DetailsParser.containsDetails(text) {
             MessageSegmentsView(
                 segments: DetailsParser.segments(text),
-                quoteColor: quoteColor,
+                quoteColor: quote,
+                italicColor: italicColor,
                 characterName: characterName,
                 userName: userName
             )
         } else {
             Text(MarkdownRenderer.render(
                 text,
-                quoteColor: quoteColor,
+                quoteColor: quote,
+                italicColor: italicColor,
                 characterName: characterName,
                 userName: userName
             ))

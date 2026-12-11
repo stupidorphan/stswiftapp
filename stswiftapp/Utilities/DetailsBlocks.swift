@@ -97,6 +97,7 @@ enum DetailsParser {
 struct MessageSegmentsView: View {
     let segments: [MessageSegment]
     let quoteColor: Color
+    var italicColor: UIColor? = .secondaryLabel
     let characterName: String
     let userName: String
 
@@ -111,7 +112,7 @@ struct MessageSegmentsView: View {
                         if let summary { markdown(summary) } else { Text("Details") }
                     } content: {
                         // AnyView breaks the recursive view type.
-                        AnyView(MessageSegmentsView(segments: body, quoteColor: quoteColor,
+                        AnyView(MessageSegmentsView(segments: body, quoteColor: quoteColor, italicColor: italicColor,
                                                     characterName: characterName, userName: userName))
                     }
                 }
@@ -120,7 +121,7 @@ struct MessageSegmentsView: View {
     }
 
     private func markdown(_ text: String) -> some View {
-        Text(MarkdownRenderer.render(text, quoteColor: quoteColor,
+        Text(MarkdownRenderer.render(text, quoteColor: quoteColor, italicColor: italicColor,
                                      characterName: characterName, userName: userName))
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
