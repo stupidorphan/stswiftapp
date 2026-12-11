@@ -122,65 +122,75 @@ struct MessageBubbleView: View {
 
 // MARK: - Input Bar
 
-struct InputBarView: View {
+struct InputBarView<PlusMenu: View, SendMenu: View>: View {
     @Binding var text: String
-    let isStreaming: Bool; let onSend: () -> Void; let onCancel: () -> Void
-    let onRegenerate: () -> Void; let onNewChat: () -> Void; let onImpersonate: () -> Void
+    let isStreaming: Bool
+    /// What a background action is doing, shown above the bar.
+    var status: String? = nil
+    let onSend: () -> Void; let onCancel: () -> Void
+    @ViewBuilder let plusMenu: () -> PlusMenu
+    /// Shown when the send button is long-pressed.
+    @ViewBuilder let sendMenu: () -> SendMenu
+
+    private var isEmpty: Bool { text.trimmingCharacters(in: .whitespaces).isEmpty }
 
     var body: some View {
-        HStack(spacing: 8) {
-            Menu {
-                Button(action: onRegenerate) {
-                    Label("Regenerate", systemImage: "arrow.counterclockwise")
+        VStack(spacing: 6) {
+            if let status {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(status).font(.footnote).foregroundStyle(.secondary)
+                    Spacer()
                 }
-                Button(action: onNewChat) {
-                    Label("Start New Chat", systemImage: "text.bubble")
-                }
-                Button(action: onImpersonate) {
-                    Label("Impersonate", systemImage: "person.fill.and.arrow.left.and.arrow.right")
-                }
-            } label: {
-                Image(systemName: "plus")
-                    .font(.title3.weight(.semibold))
-                    .frame(width: 32, height: 32)
-                    .foregroundStyle(.secondary)
+                .padding(.horizontal, 20)
+                .transition(.opacity)
             }
-
-            HStack(spacing: 0) {
-                TextField("Message", text: $text, axis: .vertical)
-                    .padding(.leading, 16).padding(.trailing, 8).padding(.vertical, 10)
-                    .lineLimit(1...5)
-                    .submitLabel(.return)
-
-                Image(systemName: "waveform")
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                    .padding(.trailing, 12)
-            }
-            .background(Color(.systemGray6))
-            .clipShape(RoundedRectangle(cornerRadius: 22))
-
-            if isStreaming {
-                Button(action: onCancel) {
-                    Image(systemName: "stop.circle.fill")
-                        .font(.system(size: 28))
-                        .foregroundStyle(.red)
+            HStack(spacing: 8) {
+                Menu {
+                    plusMenu()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.title3.weight(.semibold))
+                        .frame(width: 32, height: 32)
+                        .foregroundStyle(.secondary)
                 }
-            } else {
-                Button(action: onSend) {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 28))
-                        .foregroundStyle(
-                            text.trimmingCharacters(in: .whitespaces).isEmpty
-                                ? Color.secondary
-                                : Color.blue
-                        )
+                .accessibilityLabel("More Actions")
+
+                HStack(spacing: 0) {
+                    TextField("Message", text: $text, axis: .vertical)
+                        .padding(.leading, 16).padding(.trailing, 8).padding(.vertical, 10)
+                        .lineLimit(1...5)
+                        .submitLabel(.return)
+
+                    Image(systemName: "waveform")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .padding(.trailing, 12)
                 }
-                .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
+                .background(Color(.systemGray6))
+                .clipShape(RoundedRectangle(cornerRadius: 22))
+
+                if isStreaming {
+                    Button(action: onCancel) {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(.red)
+                    }
+                } else {
+                    Button(action: onSend) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(isEmpty || status != nil ? Color.secondary : Color.blue)
+                    }
+                    .disabled(isEmpty || status != nil)
+                    .contextMenu { sendMenu() }
+                }
             }
+            .padding(.horizontal, 16)
         }
-        .padding(.horizontal, 16).padding(.vertical, 8)
+        .padding(.vertical, 8)
         .background(Color(.systemBackground))
+        .animation(.default, value: status)
     }
 }
 
@@ -191,6 +201,8 @@ struct ChatView: View {
     @State private var viewModel: ChatViewModel
     @State private var inputText = ""
     @State private var didStartNewChat = false
+    @State private var showGuides = false
+    private var guided: GuidedSettings { .shared }
     @Environment(STAppViewModel.self) private var appViewModel
 
     /// When set, the view starts a new chat opening with this greeting
@@ -235,8 +247,17 @@ struct ChatView: View {
                 }.padding(.top, 8)
             }
             .background(Color(.systemBackground))
-            .onChange(of: viewModel.messages.count) { _, _ in
-                if let last = viewModel.messages.last?.id { withAnimation { proxy.scrollTo(last, anchor: .bottom) } }
+            // Open at the newest message and stay there as content grows.
+            .defaultScrollAnchor(.bottom)
+            .onChange(of: viewModel.messages.count) { oldCount, newCount in
+                guard let last = viewModel.messages.last?.id else { return }
+                if oldCount == 0 {
+                    // First load: jump without animation. An animated scroll through a lazy
+                    // stack of unmeasured long messages can stop past the end, leaving a blank screen.
+                    proxy.scrollTo(last, anchor: .bottom)
+                } else if newCount > oldCount {
+                    withAnimation { proxy.scrollTo(last, anchor: .bottom) }
+                }
             }
             .onChange(of: viewModel.streamedText) { _, _ in
                 withAnimation { proxy.scrollTo("streaming", anchor: .bottom) }
@@ -246,11 +267,11 @@ struct ChatView: View {
             InputBarView(
                 text: $inputText,
                 isStreaming: viewModel.isStreaming,
+                status: viewModel.guidedStatus,
                 onSend: sendMessage,
                 onCancel: { viewModel.cancelStreaming() },
-                onRegenerate: { Task { await viewModel.regenerate() } },
-                onNewChat: { viewModel.startNewChat() },
-                onImpersonate: { Task { await viewModel.impersonate(into: $inputText) } }
+                plusMenu: { plusMenu },
+                sendMenu: { guidedInputActions }
             )
         }
         .navigationTitle(character.name)
@@ -277,6 +298,7 @@ struct ChatView: View {
         }
         .task {
             viewModel.personaDescription = appViewModel.activePersonaDescription
+            viewModel.userName = appViewModel.activePersonaName
             if let greeting = newChatGreeting {
                 // .task runs again when the view reappears; start the new chat only once.
                 if !didStartNewChat {
@@ -290,9 +312,95 @@ struct ChatView: View {
         .sheet(isPresented: $viewModel.showConversationPicker) {
             ConversationPickerSheet(viewModel: viewModel)
         }
+        .sheet(isPresented: $showGuides) {
+            GuidesSheet(viewModel: viewModel)
+        }
         .alert("Error", isPresented: Binding(get: { viewModel.errorMessage != nil }, set: { if !$0 { viewModel.errorMessage = nil } })) {
             Button("OK") {}
         } message: { Text(viewModel.errorMessage ?? "") }
+    }
+
+    // MARK: Menus
+
+    @ViewBuilder private var plusMenu: some View {
+        Section {
+            Button { Task { await viewModel.regenerate() } } label: {
+                Label("Regenerate", systemImage: "arrow.counterclockwise")
+            }
+            Button { viewModel.startNewChat() } label: {
+                Label("Start New Chat", systemImage: "text.bubble")
+            }
+        }
+        Section("Guided") {
+            guidedInputActions
+            impersonateActions
+        }
+        Section {
+            if viewModel.lastGuidedInput != nil {
+                Button { viewModel.restoreInput($inputText) } label: {
+                    Label("Restore Input", systemImage: "arrow.uturn.backward")
+                }
+            }
+            Button { showGuides = true } label: {
+                let count = viewModel.scriptInjects.count
+                Label(count > 0 ? "Guides (\(count))" : "Guides", systemImage: "book")
+            }
+        }
+    }
+
+    /// Actions that use the message-box text as their instruction. Also shown when the
+    /// send button is long-pressed.
+    @ViewBuilder private var guidedInputActions: some View {
+        let busy = viewModel.isBusy
+        let hasText = !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        Button { Task { await viewModel.guidedReply($inputText) } } label: {
+            Label("Guided Reply", systemImage: "arrow.turn.down.right")
+        }.disabled(busy)
+        Button { Task { await viewModel.guidedSwipe($inputText) } } label: {
+            Label("Guided Swipe", systemImage: "arrow.left.arrow.right")
+        }.disabled(busy || !viewModel.lastMessageIsReply)
+        Button { Task { await viewModel.guidedContinue($inputText) } } label: {
+            Label("Guided Continue", systemImage: "text.append")
+        }.disabled(busy || !viewModel.lastMessageIsReply)
+        Button { Task { await viewModel.correctLastReply($inputText) } } label: {
+            Label("Correct Last Reply", systemImage: "wand.and.stars")
+        }.disabled(busy || !hasText || !viewModel.lastMessageIsReply)
+        Button { Task { await viewModel.fixSpelling($inputText) } } label: {
+            Label("Fix Spelling", systemImage: "textformat.abc")
+        }.disabled(busy || !hasText)
+        Button { viewModel.sendWithoutReply($inputText) } label: {
+            Label("Send Without Reply", systemImage: "paperplane")
+        }.disabled(busy || !hasText)
+    }
+
+    @ViewBuilder private var impersonateActions: some View {
+        let perspectives = guided.impersonations
+        if perspectives.count <= 1 {
+            Button { impersonate(perspectives.first) } label: {
+                Label("Impersonate", systemImage: "person.fill.and.arrow.left.and.arrow.right")
+            }.disabled(viewModel.isBusy)
+        } else {
+            Menu {
+                ForEach(perspectives) { perspective in
+                    Button(perspective.title.replacingOccurrences(of: "Impersonate, ", with: "")) {
+                        impersonate(perspective)
+                    }
+                }
+            } label: {
+                Label("Impersonate", systemImage: "person.fill.and.arrow.left.and.arrow.right")
+            }.disabled(viewModel.isBusy)
+        }
+    }
+
+    /// Writes the user's next message. With a perspective, the message-box text is the outline.
+    private func impersonate(_ perspective: GuidedPrompt?) {
+        Task {
+            if let perspective {
+                await viewModel.guidedImpersonate($inputText, perspective: perspective)
+            } else {
+                await viewModel.impersonate(into: $inputText)
+            }
+        }
     }
 
     private func sendMessage() {
@@ -335,9 +443,14 @@ struct ChatView: View {
         return groups
     }
     private func parseDate(_ str: String) -> Date? {
-        let fmt = ISO8601DateFormatter(); fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fmt.date(from: str) ?? ISO8601DateFormatter().date(from: str)
+        Self.fractionalDateFormatter.date(from: str) ?? Self.dateFormatter.date(from: str)
     }
+    private static let fractionalDateFormatter: ISO8601DateFormatter = {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fmt
+    }()
+    private static let dateFormatter = ISO8601DateFormatter()
 }
 
 // MARK: - ViewModel
@@ -349,10 +462,10 @@ final class ChatViewModel {
     var character: STCharacter; var chat: STChat?
     var conversations: [STConversationInfo] = []
     var showConversationPicker = false
-    private let client = STAPIClient.shared; private var streamingTask: Task<Void, Never>?
+    let client = STAPIClient.shared; private var streamingTask: Task<Void, Never>?
 
     /// The chat file's metadata line (`chat_metadata`, `create_date`, …), written back unchanged on save.
-    private var chatHeader: [String: JSONValue]?
+    var chatHeader: [String: JSONValue]?
     /// Set when an existing chat failed to load, so a save can't overwrite it with a partial history.
     private var loadFailed = false
     /// Saves run one after another, so an older snapshot can never land after a newer one.
@@ -360,6 +473,13 @@ final class ChatViewModel {
 
     /// Persona description injected into the system prompt.
     var personaDescription: String = ""
+    /// The active persona's name ({{user}}).
+    var userName: String = "User"
+
+    /// What a Guided Generations action is doing, shown above the message box.
+    var guidedStatus: String?
+    /// The message-box text a guided action last used up, for Restore Input.
+    var lastGuidedInput: String?
 
     init(character: STCharacter, chat: STChat?) { self.character = character; self.chat = chat }
 
@@ -481,12 +601,14 @@ final class ChatViewModel {
         await generateResponse(characterName: characterName, userName: userName)
     }
 
-    enum GenerateMode { case normal, swipe, impersonate }
+    enum GenerateMode { case normal, swipe, impersonate, continueLast }
 
-    private func generateResponse(characterName: String, userName: String, mode: GenerateMode = .normal) async {
+    /// Streams a reply. `guidance` is a one-off instruction added to this request only.
+    func generateResponse(characterName: String, userName: String, mode: GenerateMode = .normal, guidance: ScriptInject? = nil) async {
+        guard loadAPIConfig() != nil else { errorMessage = "No API config. Go to Settings → API."; return }
+        if mode == .normal || mode == .swipe { await refreshAutoGuides() }
         isStreaming = true; streamedText = ""
-        let config = loadAPIConfig()
-        guard let config = config else { errorMessage = "No API config. Go to Settings → API."; isStreaming = false; return }
+        guard let config = loadAPIConfig() else { isStreaming = false; return }
 
         // Create a new chat if none exists
         if chat == nil {
@@ -495,9 +617,10 @@ final class ChatViewModel {
             chat = STChat(fileName: fname, fileID: clean, fileSize: nil, avatar: character.avatar, group: nil, mes: nil, lastMes: nil, chatItems: nil, chatMetadata: nil)
         }
 
-        let typeStr = mode == .swipe ? "swipe" : mode == .impersonate ? "impersonate" : "normal"
+        let typeStr = mode == .swipe ? "swipe" : mode == .impersonate ? "impersonate" : mode == .continueLast ? "continue" : "normal"
         let body = STGenerateRequest(type: typeStr,
-            messages: buildPrompt(for: characterName, user: userName, skipLastAssistant: mode == .swipe),
+            messages: buildPrompt(for: characterName, user: userName, skipLastAssistant: mode == .swipe,
+                                  extra: guidance.map { [$0] } ?? []),
             model: config.model, temperature: config.temperature,
             maxTokens: config.maxTokens, maxCompletionTokens: config.maxCompletionTokens,
             stream: true, topP: config.topP, topK: config.topK,
@@ -528,6 +651,10 @@ final class ChatViewModel {
                         }
                     case .impersonate:
                         break // handled separately via impersonateText callback
+                    case .continueLast:
+                        if let lastIdx = messages.indices.last, !messages[lastIdx].isUser {
+                            messages[lastIdx].setText(GuidedPrompting.join(messages[lastIdx].mes, full))
+                        }
                     }
                     streamedText = ""
                     chatLog("Message received: \(full.prefix(50))...")
@@ -636,15 +763,19 @@ final class ChatViewModel {
     // MARK: - Impersonate
 
     /// Generates a message as the user and puts the result into the input field.
-    func impersonate(into inputBinding: Binding<String>) async {
-        guard let lastMsg = messages.last else { return }
+    /// Writes the user's next message. `direction` (a perspective prompt plus the user's
+    /// outline, from Guided Generations) is added to the instruction when given.
+    func impersonate(into inputBinding: Binding<String>, direction: String? = nil) async {
+        guard !messages.isEmpty else { return }
         isStreaming = true; streamedText = ""
         guard let config = loadAPIConfig() else { errorMessage = "No API config."; isStreaming = false; return }
 
-        let userName = lastMsg.isUser ? lastMsg.name : "User"
+        let userName = self.userName
         var prompt = buildPrompt(for: character.name, user: userName)
         // Append impersonation instruction (matching frontend format)
-        prompt.append(STPromptMessage(role: "system", content: "[Write your next reply from the point of view of \(userName), using the chat history so far as a guideline for the writing style of \(userName). Don't write as \(character.name) or system. Don't describe actions of \(character.name).]"))
+        var instruction = "[Write your next reply from the point of view of \(userName), using the chat history so far as a guideline for the writing style of \(userName). Don't write as \(character.name) or system. Don't describe actions of \(character.name).]"
+        if let direction, !direction.isEmpty { instruction += "\n" + direction }
+        prompt.append(STPromptMessage(role: "system", content: instruction))
 
         let body = STGenerateRequest(
             type: "impersonate",
@@ -714,7 +845,7 @@ final class ChatViewModel {
     }
     /// Queue a save of the current chat. The snapshot is taken now and saves run in order,
     /// so the server always ends up with the latest state.
-    private func save() {
+    func save() {
         guard !messages.isEmpty, let c = chat else { return }
         guard !loadFailed else {
             errorMessage = "This chat didn't load, so changes weren't saved to avoid overwriting it. Reopen the chat and try again."
@@ -740,7 +871,7 @@ final class ChatViewModel {
             } catch { errorMessage = "Save failed: \(error.localizedDescription)" }
         }
     }
-    private func loadAPIConfig() -> STAPIConfig? {
+    func loadAPIConfig() -> STAPIConfig? {
         let store = SettingsStore.shared
         return STAPIConfig(
             chatCompletionSource: store.chatCompletionSource,
@@ -762,18 +893,26 @@ final class ChatViewModel {
             customExcludeBody: store.customExcludeBody.isEmpty ? nil : store.customExcludeBody
         )
     }
-    private func buildPrompt(for name: String, user: String, skipLastAssistant: Bool = false) -> [STPromptMessage] {
-        var m: [STPromptMessage] = []
+    /// The request messages: system prompt, the last 20 messages, and the chat's
+    /// persistent guides (`script_injects`) plus any one-off `extra` injections.
+    func buildPrompt(for name: String, user: String, skipLastAssistant: Bool = false, extra: [ScriptInject] = []) -> [STPromptMessage] {
         let sp = systemPrompt()
-        m.append(STPromptMessage(role: "system", content: sp.isEmpty ? "You are \(name)." : sp))
         var msgs = Array(messages.suffix(20))
         if skipLastAssistant, let last = msgs.last, !last.isUser {
             msgs.removeLast()
         }
-        for msg in msgs {
-            m.append(STPromptMessage(role: msg.isUser ? "user" : "assistant", content: msg.mes))
+        let history = msgs.map { STPromptMessage(role: $0.isUser ? "user" : "assistant", content: $0.mes) }
+        func macros(_ inject: ScriptInject) -> ScriptInject {
+            var inject = inject
+            inject.value = MacroProcessor.substitute(inject.value, characterName: name, userName: user)
+            return inject
         }
-        return m
+        return GuidedPrompting.assemble(
+            system: sp.isEmpty ? "You are \(name)." : sp,
+            history: history,
+            injects: scriptInjects.map { (id: $0.key, inject: macros($0.value)) },
+            ephemeral: extra.map(macros)
+        )
     }
     private func systemPrompt() -> String {
         var p: [String] = []

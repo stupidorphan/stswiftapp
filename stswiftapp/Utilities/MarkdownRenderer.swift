@@ -78,7 +78,34 @@ struct MarkdownRenderer {
         userName: String = ""
     ) -> AttributedString {
         guard !text.isEmpty else { return AttributedString("") }
+        let key = "\(quoteColor)|\(italicColor.map { "\($0)" } ?? "-")|\(characterName)|\(userName)|\(text)" as NSString
+        if let cached = cache.object(forKey: key) { return cached.value }
+        let rendered = renderUncached(text, quoteColor: quoteColor, italicColor: italicColor,
+                                      characterName: characterName, userName: userName)
+        cache.setObject(Rendered(rendered), forKey: key, cost: text.utf16.count)
+        return rendered
+    }
 
+    private final class Rendered {
+        let value: AttributedString
+        init(_ value: AttributedString) { self.value = value }
+    }
+
+    /// Rendered messages, so redrawing the chat doesn't re-parse them. Macros like {{time}}
+    /// are fixed at first render, as they are once a message is shown.
+    private static let cache: NSCache<NSString, Rendered> = {
+        let cache = NSCache<NSString, Rendered>()
+        cache.totalCostLimit = 4_000_000 // characters
+        return cache
+    }()
+
+    private static func renderUncached(
+        _ text: String,
+        quoteColor: Color,
+        italicColor: UIColor?,
+        characterName: String,
+        userName: String
+    ) -> AttributedString {
         let preprocessed = preprocess(text, characterName: characterName, userName: userName)
         do {
             var attr = try AttributedString(
@@ -220,34 +247,36 @@ struct MarkdownRenderer {
     /// configured quote colour, then strips the sentinel characters while
     /// preserving all other attributes (bold, italic, etc.).
     private static func postprocessQuotedText(_ attr: inout AttributedString, quoteColor: Color) {
-        let charStr = String(attr.characters)
-        guard charStr.contains(quoteSentinel) else { return }
-
-        var resultBuilder = AttributedString()
-        var isInsideQuote = false
+        let sentinels = indices(of: quoteSentinel, in: attr)
+        guard !sentinels.isEmpty else { return }
         let uiQuote = UIColor(quoteColor)
-
-        var idx = attr.startIndex
-        while idx < attr.endIndex {
-            let char = attr[idx..<attr.index(afterCharacter: idx)]
-            let charStr = String(char.characters)
-
-            if charStr == quoteSentinel {
-                isInsideQuote.toggle()
-                idx = attr.index(afterCharacter: idx)
-                continue
-            }
-
-            var run = char
-            if isInsideQuote {
-                run.foregroundColor = uiQuote
-            }
-
-            resultBuilder.append(run)
-            idx = attr.index(afterCharacter: idx)
+        var result = AttributedString()
+        var start = attr.startIndex
+        var isInsideQuote = false
+        // Copy the spans between sentinels in one piece each, colouring the quoted ones.
+        for sentinel in sentinels {
+            var span = AttributedString(attr[start..<sentinel])
+            if isInsideQuote { span.foregroundColor = uiQuote }
+            result.append(span)
+            isInsideQuote.toggle()
+            start = attr.characters.index(after: sentinel)
         }
+        var tail = AttributedString(attr[start..<attr.endIndex])
+        if isInsideQuote { tail.foregroundColor = uiQuote }
+        result.append(tail)
+        attr = result
+    }
 
-        attr = resultBuilder
+    /// Positions of a one-character marker, found in a single pass.
+    private static func indices(of marker: String, in attr: AttributedString) -> [AttributedString.Index] {
+        guard let target = marker.first, String(attr.characters).contains(target) else { return [] }
+        var found: [AttributedString.Index] = []
+        var index = attr.characters.startIndex
+        while index < attr.characters.endIndex {
+            if attr.characters[index] == target { found.append(index) }
+            index = attr.characters.index(after: index)
+        }
+        return found
     }
 
     /// Finds line-break sentinel characters in the AttributedString and
@@ -255,28 +284,18 @@ struct MarkdownRenderer {
     /// as a visible line break in an AttributedString, regardless of
     /// paragraph-style defaults or markdown-parser behaviour.
     private static func postprocessLineBreaks(_ attr: inout AttributedString) {
-        let charStr = String(attr.characters)
-        guard charStr.contains(lineBreakSentinel) else { return }
-
-        var resultBuilder = AttributedString()
-
-        var idx = attr.startIndex
-        while idx < attr.endIndex {
-            let range = attr.index(afterCharacter: idx)
-            let char = attr[idx..<range]
-            let charStr = String(char.characters)
-
-            if charStr == lineBreakSentinel {
-                // Replace sentinel with a literal newline that Text will render.
-                resultBuilder.append(AttributedString("\n"))
-            } else {
-                resultBuilder.append(char)
-            }
-
-            idx = range
+        let sentinels = indices(of: lineBreakSentinel, in: attr)
+        guard !sentinels.isEmpty else { return }
+        var result = AttributedString()
+        var start = attr.startIndex
+        for sentinel in sentinels {
+            result.append(attr[start..<sentinel])
+            // A literal newline, which Text always renders as a line break.
+            result.append(AttributedString("\n"))
+            start = attr.characters.index(after: sentinel)
         }
-
-        attr = resultBuilder
+        result.append(attr[start..<attr.endIndex])
+        attr = result
     }
 
     /// Replace __text__ (underscore-based underline) with <u>text</u> HTML tags.
@@ -310,6 +329,7 @@ struct MarkdownRenderer {
 
     /// Replace :emoji: shortcodes with actual emoji characters.
     private static func replaceEmoji(_ text: String) -> String {
+        guard text.contains(":") else { return text }
         var result = text
         for (shortcode, emoji) in emojiMap {
             result = result.replacingOccurrences(of: shortcode, with: emoji)

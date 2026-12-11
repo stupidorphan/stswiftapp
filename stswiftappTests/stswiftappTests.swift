@@ -1,3 +1,4 @@
+import SwiftUI
 //
 //  stswiftappTests.swift
 //  stswiftappTests
@@ -282,5 +283,72 @@ struct QuoteContrastTests {
 
     @Test func contrastMatchesWCAG() {
         #expect(abs(RGBColor.white.contrast(with: .black) - 21) < 0.01)
+    }
+}
+
+@MainActor struct ChatListMatchingTests {
+    func character(_ name: String, avatar: String) throws -> STCharacter {
+        try JSONDecoder().decode(STCharacter.self, from: Data(#"{"name":"\#(name)","avatar":"\#(avatar)"}"#.utf8))
+    }
+    func chat(_ file: String, avatar: String?, last: Double, mes: String) throws -> STChat {
+        var json: [String: Any] = ["file_name": file, "last_mes": last, "mes": mes]
+        if let avatar { json["avatar"] = avatar }
+        return try JSONDecoder().decode(STChat.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    @Test func sameNamedCharactersKeepTheirOwnChats() throws {
+        let dane = try character("Dane", avatar: "Dane.png")
+        let dane1 = try character("Dane", avatar: "Dane1.png")
+        let chats = [
+            try chat("Dane - a.jsonl", avatar: "Dane.png", last: 300, mes: "newest"),
+            try chat("Dane - b.jsonl", avatar: "Dane1.png", last: 200, mes: "other card"),
+            try chat("Dane - c.jsonl", avatar: "Dane.png", last: 100, mes: "older"),
+        ]
+        #expect(HomeViewModel.recentChat(for: dane, in: chats)?.mes == "newest")
+        #expect(HomeViewModel.recentChat(for: dane1, in: chats)?.mes == "other card")
+        #expect(HomeViewModel.sorted([dane1, dane], by: chats).map(\.avatar) == ["Dane.png", "Dane1.png"])
+    }
+
+    @Test func chatsWithoutAvatarFallBackToTheName() throws {
+        let vi = try character("vi", avatar: "vi.png")
+        let chats = [try chat("vi - 2026.jsonl", avatar: nil, last: 1, mes: "hi")]
+        #expect(HomeViewModel.recentChat(for: vi, in: chats)?.mes == "hi")
+        #expect(HomeViewModel.recentChat(for: try character("v", avatar: "v.png"), in: chats) == nil)
+    }
+}
+
+struct ChatListFormatTests {
+    let calendar = Calendar(identifier: .gregorian)
+    var now: Date { calendar.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 15))! }
+    func daysAgo(_ days: Int, hour: Int = 10) -> Date {
+        let day = calendar.date(byAdding: .day, value: -days, to: now)!
+        return calendar.date(bySettingHour: hour, minute: 0, second: 0, of: day)!
+    }
+
+    @Test func timestampsFollowIMessage() {
+        #expect(ChatListFormat.timestamp(daysAgo(0), now: now, calendar: calendar)
+                == daysAgo(0).formatted(date: .omitted, time: .shortened))
+        #expect(ChatListFormat.timestamp(daysAgo(1), now: now, calendar: calendar) == "Yesterday")
+        #expect(ChatListFormat.timestamp(daysAgo(3), now: now, calendar: calendar)
+                == daysAgo(3).formatted(.dateTime.weekday(.wide)))
+        #expect(ChatListFormat.timestamp(daysAgo(10), now: now, calendar: calendar)
+                == daysAgo(10).formatted(.dateTime.month(.defaultDigits).day().year(.twoDigits)))
+    }
+
+    @Test func previewIsPlainText() {
+        #expect(ChatListFormat.preview("*the phone hit her vision*\n\n\"**Hi**\" she said") ==
+                "the phone hit her vision \"Hi\" she said")
+        #expect(ChatListFormat.preview("<details><summary>Stats</summary>HP 10</details> ok") == "Stats HP 10 ok")
+        #expect(ChatListFormat.preview("# Title\n> quote\nsnake_case __under__") == "Title quote snake_case under")
+    }
+}
+
+@MainActor struct MarkdownRendererTests {
+    @Test func quotesAreColouredAndLineBreaksKept() {
+        let rendered = MarkdownRenderer.render("He said \"hi *there*\" and left.\nNext line", quoteColor: .red)
+        #expect(String(rendered.characters) == "He said \"hi there\" and left.\nNext line")
+        let coloured = rendered.runs.filter { $0.uiKit.foregroundColor == UIColor(Color.red) }
+            .map { String(rendered[$0.range].characters) }.joined()
+        #expect(coloured == "hi there")
     }
 }

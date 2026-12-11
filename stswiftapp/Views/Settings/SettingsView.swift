@@ -168,6 +168,19 @@ struct SettingsView: View {
                     Label("World Info", systemImage: "globe")
                 }
 
+                // MARK: Guided Generations
+                Section {
+                    NavigationLink {
+                        GuidedSettingsView()
+                    } label: {
+                        Label("Guided Generations", systemImage: "wand.and.stars")
+                    }
+                } header: {
+                    Label("Chat Tools", systemImage: "bubble.left.and.text.bubble.right")
+                } footer: {
+                    Text("Guided replies, impersonation, persistent guides and corrections, in the + menu of a chat.")
+                }
+
                 // MARK: Appearance
                 Section {
                     ColorPicker("Quote Color", selection: Binding(

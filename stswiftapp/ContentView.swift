@@ -80,7 +80,8 @@ final class HomeViewModel {
         isRefreshing = true
         do {
             async let chars: [STCharacter] = client.postArray("/api/characters/all", body: EmptyBody())
-            let body: [String: String] = ["metadata": "true", "max": "100"]
+            // Enough chat files that every character's latest chat is included.
+            let body: [String: String] = ["metadata": "true", "max": "1000"]
             async let recentChats: [STChat] = client.postArray("/api/chats/recent", body: body)
 
             let (loadedChars, loadedChats) = try await (chars, recentChats)
@@ -98,33 +99,58 @@ final class HomeViewModel {
     }
 
     /// Characters sorted by most recent chat activity
-    var sortedCharacters: [STCharacter] {
-        var charMap: [String: Double] = [:]
-        for chat in chats {
-            // Use characterName (which includes file_name fallback) for matching
-            if let name = chat.characterName, let ts = chat.lastMes?.value {
-                charMap[name] = max(charMap[name] ?? 0, ts)
-            }
-        }
-        return characters.sorted { a, b in
-            let aDate = charMap[a.name] ?? a.dateLastChat ?? 0
-            let bDate = charMap[b.name] ?? b.dateLastChat ?? 0
-            return aDate > bDate
+    var sortedCharacters: [STCharacter] { Self.sorted(characters, by: chats) }
+
+    /// Like iMessage, the list shows only characters you have chatted with, newest first.
+    var conversations: [STCharacter] {
+        sortedCharacters.filter { recentChat(for: $0) != nil || ($0.dateLastChat ?? 0) > 0 }
+    }
+
+    /// Conversations whose character name or last message contains `query`.
+    func conversations(matching query: String) -> [STCharacter] {
+        let query = query.trimmingCharacters(in: .whitespaces)
+        guard !query.isEmpty else { return conversations }
+        return conversations.filter { character in
+            character.name.localizedStandardContains(query)
+                || (recentChat(for: character)?.mes ?? "").localizedStandardContains(query)
         }
     }
 
     /// Most recent chat for a given character
-    func recentChat(for character: STCharacter) -> STChat? {
-        // Primary match: characterName from avatar or file_name parsing
-        if let match = chats.first(where: { $0.characterName == character.name }) {
-            return match
+    func recentChat(for character: STCharacter) -> STChat? { Self.recentChat(for: character, in: chats) }
+
+    /// Names shared by more than one character, so their rows can show which card they are.
+    var duplicateNames: Set<String> {
+        Set(Dictionary(grouping: characters, by: \.name).filter { $0.value.count > 1 }.keys)
+    }
+
+    /// Whether a chat belongs to a character. Chats name their character's card (avatar), so two
+    /// characters with the same name keep their own chats; only chats without one fall back to the name.
+    static func chat(_ chat: STChat, belongsTo character: STCharacter) -> Bool {
+        guard chat.group == nil else { return false }
+        if let avatar = chat.avatar, !avatar.isEmpty { return avatar == character.avatar }
+        return chat.characterName == character.name
+    }
+
+    static func recentChat(for character: STCharacter, in chats: [STChat]) -> STChat? {
+        let own = chats.filter { chat($0, belongsTo: character) }
+        if let latest = own.max(by: { ($0.lastMes?.value ?? 0) < ($1.lastMes?.value ?? 0) }) {
+            return latest
         }
-        // Fallback: match by file_name containing the character name
-        // Handles cases where chat file naming doesn't follow "Name - timestamp.jsonl"
+        // Chats with no card or usable file name: match the character's name inside the file name.
         return chats.first { chat in
+            guard chat.group == nil, chat.avatar?.isEmpty ?? true, chat.characterName == nil else { return false }
             let fn = chat.fileID ?? (chat.fileName as NSString).deletingPathExtension
             return fn.localizedCaseInsensitiveContains(character.name)
         }
+    }
+
+    static func sorted(_ characters: [STCharacter], by chats: [STChat]) -> [STCharacter] {
+        func lastActivity(_ character: STCharacter) -> Double {
+            recentChat(for: character, in: chats)?.lastMes?.value ?? character.dateLastChat ?? 0
+        }
+        let dates = Dictionary(characters.map { ($0.id, lastActivity($0)) }, uniquingKeysWith: max)
+        return characters.sorted { (dates[$0.id] ?? 0) > (dates[$1.id] ?? 0) }
     }
 
     func deleteCharacter(_ character: STCharacter) async {
@@ -167,27 +193,35 @@ struct HomeView: View {
     @State private var viewModel = HomeViewModel()
     @State private var showFileImporter = false
     @State private var showCreateCharacter = false
+    @State private var searchText = ""
 
     var body: some View {
         NavigationStack {
             Group {
                 if viewModel.isLoading && viewModel.characters.isEmpty {
                     ProgressView("Loading...")
-                } else if viewModel.characters.isEmpty {
+                } else if viewModel.conversations.isEmpty {
                     ContentUnavailableView(
-                        "No Characters",
-                        systemImage: "person.slash",
-                        description: Text("Import characters from PNG or JSON files")
+                        "No Chats",
+                        systemImage: "bubble.left.and.bubble.right",
+                        description: Text("Start a chat from the Characters tab, or create or import a character with the compose button.")
                     )
                 } else {
+                    let duplicateNames = viewModel.duplicateNames
+                    let results = viewModel.conversations(matching: searchText)
                     List {
-                        ForEach(viewModel.sortedCharacters) { character in
+                        ForEach(results) { character in
                             let chat = viewModel.recentChat(for: character)
                             NavigationLink {
                                 ChatView(character: character, chat: chat)
                             } label: {
-                                CharacterChatRow(character: character, chat: chat)
+                                CharacterChatRow(
+                                    character: character, chat: chat,
+                                    showsCardName: duplicateNames.contains(character.name)
+                                )
                             }
+                            .navigationLinkIndicatorVisibility(.hidden)
+                            .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                             .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) {
                                     Task { await viewModel.deleteCharacter(character) }
@@ -199,9 +233,15 @@ struct HomeView: View {
                     }
                     .listStyle(.plain)
                     .refreshable { await viewModel.refreshFromServer() }
+                    .overlay {
+                        if results.isEmpty && !searchText.isEmpty {
+                            ContentUnavailableView.search(text: searchText)
+                        }
+                    }
                 }
             }
             .navigationTitle("Chats")
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search")
             .task { await viewModel.loadAll() }
             .alert("Error", isPresented: Binding(get: { viewModel.errorMessage != nil }, set: { if !$0 { viewModel.errorMessage = nil } })) {
                 Button("OK") {}
@@ -232,8 +272,9 @@ struct HomeView: View {
                             Label("Import from File", systemImage: "square.and.arrow.down")
                         }
                     } label: {
-                        Image(systemName: "plus")
+                        Image(systemName: "square.and.pencil")
                     }
+                    .accessibilityLabel("New Character")
                 }
             }
             .fileImporter(
@@ -251,57 +292,99 @@ struct HomeView: View {
     }
 }
 
+/// A conversation row laid out like iMessage: avatar, bold name with the time and a chevron
+/// on the right, and two lines of the last message as plain text.
 struct CharacterChatRow: View {
     let character: STCharacter
     let chat: STChat?
+    /// Show the card's file name next to the name, to tell apart characters that share a name.
+    var showsCardName = false
+
+    private var cardName: String? {
+        guard showsCardName else { return nil }
+        let base = (character.avatar as NSString).deletingPathExtension
+        return base.isEmpty || base == character.name ? nil : base
+    }
+
+    private var lastActivity: Date? {
+        if let date = chat?.lastMessageDate { return date }
+        guard let ms = character.dateLastChat, ms > 0 else { return nil }
+        return Date(timeIntervalSince1970: ms / 1000)
+    }
 
     var body: some View {
-        HStack(spacing: 16) {
+        HStack(alignment: .center, spacing: 12) {
             STAuthAsyncImage(
                 avatar: character.avatar,
                 name: character.name,
-                cornerRadius: 24,
-                size: 52
+                cornerRadius: 25,
+                size: 50
             )
             .clipShape(Circle())
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(character.name)
-                    .font(.headline)
-                    .lineLimit(1)
-                if let msg = chat?.mes {
-                    Text(msg)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                } else if !character.creatorNotes.isEmpty {
-                    Text(creatorNotesFirstLine)
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(character.name)
+                        .font(.body.weight(.semibold))
                         .lineLimit(1)
+                    if let cardName {
+                        Text(cardName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
+                    if let lastActivity {
+                        Text(ChatListFormat.timestamp(lastActivity))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
                 }
-            }
-
-            Spacer()
-
-            if let date = chat?.lastMessageDate {
-                Text(date, style: .relative)
-                    .font(.caption2)
+                Text(ChatListFormat.preview(chat?.mes ?? ""))
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
-            } else if let added = character.dateAdded {
-                Text(Date(timeIntervalSince1970: added / 1000), style: .relative)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .lineLimit(2, reservesSpace: true)
             }
         }
-        .padding(.vertical, 8)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Text formatting for the chat list, following iMessage's conventions.
+enum ChatListFormat {
+    /// "9:41 AM" today, "Yesterday", the weekday within the last week, otherwise a short date.
+    static func timestamp(_ date: Date, now: Date = .now, calendar: Calendar = .current) -> String {
+        if calendar.isDate(date, inSameDayAs: now) {
+            return date.formatted(date: .omitted, time: .shortened)
+        }
+        if isDay(date, daysBefore: 1, now: now, calendar: calendar) {
+            return "Yesterday"
+        }
+        let startOfToday = calendar.startOfDay(for: now)
+        if let weekAgo = calendar.date(byAdding: .day, value: -6, to: startOfToday), date >= weekAgo, date < now {
+            return date.formatted(.dateTime.weekday(.wide))
+        }
+        return date.formatted(.dateTime.month(.defaultDigits).day().year(.twoDigits))
     }
 
-    private var creatorNotesFirstLine: String {
-        character.creatorNotes
-            .components(separatedBy: "\n")
-            .first?
-            .trimmingCharacters(in: .whitespaces) ?? ""
+    private static func isDay(_ date: Date, daysBefore: Int, now: Date, calendar: Calendar) -> Bool {
+        guard let day = calendar.date(byAdding: .day, value: -daysBefore, to: now) else { return false }
+        return calendar.isDate(date, inSameDayAs: day)
+    }
+
+    /// The last message as one plain line: HTML tags and markdown markers removed,
+    /// line breaks and runs of spaces collapsed.
+    static func preview(_ text: String) -> String {
+        var s = text.replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?m)^\s{0,3}(#{1,6}|>)\s*"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\*+|~~|`+|(?<!\w)__|__(?!\w)"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return s.trimmingCharacters(in: .whitespaces)
     }
 }
 
